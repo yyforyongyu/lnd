@@ -814,17 +814,33 @@ func (b *BtcWallet) LastUnusedAddress(addrType lnwallet.AddressType,
 	return info.Addr, nil
 }
 
+// isKVDBInternalScope excludes protocol key scopes from lnd's
+// legacy wallet ownership and spend eligibility.
+func (b *BtcWallet) isKVDBInternalScope(info *base.AddressInfo) bool {
+	// A full root origin and a named XPub child both identify their scope.
+	// Raw imported keys have neither and remain eligible here.
+	if info.Derivation != nil {
+		return !waddrmgr.IsDefaultScope(info.Derivation.KeyScope)
+	}
+
+	return info.ChildPath != nil &&
+		!waddrmgr.IsDefaultScope(info.ChildPath.KeyScope)
+}
+
 // IsOurAddress checks if the passed address belongs to this wallet.
 //
 // This is a part of the WalletController interface.
 func (b *BtcWallet) IsOurAddress(a address.Address) bool {
-	_, err := b.wallet.GetAddressInfo(
-		context.Background(), base.GetAddressInfoQuery{
-			Addr:        a,
-			SkipBalance: true,
-		},
-	)
-	return err == nil
+	ctx := context.Background()
+	info, err := b.wallet.GetAddressInfo(ctx, base.GetAddressInfoQuery{
+		Addr:        a,
+		SkipBalance: true,
+	})
+	if err != nil {
+		return false
+	}
+
+	return !b.isKVDBBackend() || !b.isKVDBInternalScope(&info)
 }
 
 // AddressInfo returns the information about an address, if it's known to this
@@ -1526,6 +1542,45 @@ func (b *BtcWallet) isImmatureCoinbase(utxo *base.Utxo) bool {
 		utxo.Confirmations < int32(b.netParams.CoinbaseMaturity)
 }
 
+// isInternalScopeKVDBAddr reports whether addr belongs to a non-default
+// internal key scope (such as purpose 1017) on a legacy KVDB backend. Native
+// SQL backends exclude NoChainSync accounts at the store layer, whereas
+// waddrmgr-backed KVDB stores index derived internal-scope keys as P2WPKH
+// addresses and can record credits when a relevant tx also touches a default
+// wallet scope.
+func (b *BtcWallet) isInternalScopeKVDBAddr(ctx context.Context,
+	addr address.Address) bool {
+
+	if !b.isKVDBBackend() {
+		return false
+	}
+	if _, ok := addr.(*address.AddressWitnessPubKeyHash); !ok {
+		return false
+	}
+
+	info, err := b.wallet.GetAddressInfo(ctx, base.GetAddressInfoQuery{
+		Addr:        addr,
+		SkipBalance: true,
+	})
+	if err != nil {
+		return false
+	}
+
+	return b.isKVDBInternalScope(&info)
+}
+
+// isInternalScopeKVDBUTXO reports whether utxo is a legacy KVDB credit
+// recorded for a non-default internal key scope.
+func (b *BtcWallet) isInternalScopeKVDBUTXO(ctx context.Context,
+	utxo *base.Utxo) bool {
+
+	if utxo.AddressType != waddrmgr.WitnessPubKey {
+		return false
+	}
+
+	return b.isInternalScopeKVDBAddr(ctx, utxo.Address)
+}
+
 // isEligibleAutoCoin reports whether utxo satisfies the wallet-wide eligibility
 // rules shared by automatic coin selection in SendOutputs, CreateSimpleTx,
 // FundPsbt, and ListUnspentWitness.
@@ -1534,6 +1589,7 @@ func (b *BtcWallet) isEligibleAutoCoin(ctx context.Context,
 
 	return !utxo.Locked && !utxo.HasConflictingTx &&
 		!b.isImmatureCoinbase(utxo) &&
+		!b.isInternalScopeKVDBUTXO(ctx, utxo) &&
 		witnessAddressType(utxo.PkScript) != lnwallet.UnknownAddressType
 }
 
@@ -1552,7 +1608,8 @@ func (b *BtcWallet) validateManualSimpleTxUtxo(ctx context.Context,
 	}
 	if utxo.Account != lnwallet.DefaultAccountName ||
 		utxo.Confirmations < minConfs || utxo.HasConflictingTx ||
-		b.isImmatureCoinbase(utxo) {
+		b.isImmatureCoinbase(utxo) ||
+		b.isInternalScopeKVDBUTXO(ctx, utxo) {
 
 		return base.ErrUtxoNotEligible
 	}
