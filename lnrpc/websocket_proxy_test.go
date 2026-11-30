@@ -2,6 +2,7 @@ package lnrpc
 
 import (
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -172,4 +173,199 @@ func TestWebSocketProxyReadLimit(t *testing.T) {
 		t, timedOut,
 		"connection stayed open, oversized message was accepted",
 	)
+}
+
+// TestWebSocketProxyBodylessStreamSuccess verifies that bodyless GET and
+// DELETE WebSocket requests pass http.NoBody so grpc-gateway v2.29.0 body
+// draining returns immediately without waiting for a client WebSocket message,
+// while ping/pong and client close handling remain active.
+func TestWebSocketProxyBodylessStreamSuccess(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name           string
+		query          string
+		expectedMethod string
+	}{
+		{
+			name:           "default GET subscription",
+			query:          "",
+			expectedMethod: http.MethodGet,
+		},
+		{
+			name:           "method override DELETE stream",
+			query:          "?method=DELETE",
+			expectedMethod: http.MethodDelete,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Start a backend handler that drains r.Body
+			// like grpc-gateway v2.29.0 before streaming a single
+			// JSON event and waiting for request cancellation, and
+			// expose it through a ping/pong-enabled WebSocket
+			// proxy.
+			methodCh := make(chan string, 1)
+			copyErrCh := make(chan error, 1)
+			upstreamDone := make(chan struct{})
+			expectedMsg := `{"result":{"state":"NON_EXISTING"}}`
+
+			backend := http.HandlerFunc(func(w http.ResponseWriter,
+				r *http.Request) {
+
+				defer close(upstreamDone)
+
+				methodCh <- r.Method
+				_, copyErr := io.Copy(io.Discard, r.Body)
+				copyErrCh <- copyErr
+
+				_, err := io.WriteString(w, expectedMsg+"\n")
+				if err != nil {
+					return
+				}
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+
+				<-r.Context().Done()
+			})
+
+			proxy := NewWebSocketProxy(
+				backend, btclog.Disabled,
+				25*time.Millisecond, 200*time.Millisecond, nil,
+			)
+			server := httptest.NewServer(proxy)
+			defer server.Close()
+
+			// Act: Connect without writing a frame, wait across
+			// multiple ping intervals so ping/pong stays active,
+			// read the streamed event, and close cleanly.
+			wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+			conn, resp, err := websocket.DefaultDialer.Dial(
+				wsURL+tc.query, nil,
+			)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+
+			time.Sleep(75 * time.Millisecond)
+
+			deadline := time.Now().Add(5 * time.Second)
+			require.NoError(t, conn.SetReadDeadline(deadline))
+			msgType, payload, readErr := conn.ReadMessage()
+
+			closeFrame := websocket.FormatCloseMessage(
+				websocket.CloseNormalClosure, "done",
+			)
+			_ = conn.WriteMessage(
+				websocket.CloseMessage, closeFrame,
+			)
+			require.NoError(t, conn.Close())
+
+			// Assert: Verify the upstream request drained r.Body
+			// without error using the expected method, streamed the
+			// event, and terminated promptly when the client
+			// closed.
+			require.NoError(t, readErr)
+			require.Equal(t, websocket.TextMessage, msgType)
+			require.Equal(t, expectedMsg, string(payload))
+
+			closed := false
+			select {
+			case <-upstreamDone:
+				closed = true
+			case <-time.After(5 * time.Second):
+			}
+			require.True(
+				t, closed,
+				"timed out waiting for upstream cancellation",
+			)
+			require.NoError(t, <-copyErrCh)
+			require.Equal(t, tc.expectedMethod, <-methodCh)
+		})
+	}
+}
+
+// TestWebSocketProxyMethodOverridePostSuccess verifies that requests
+// overridden to POST still forward a client WebSocket message through the
+// request pipe with an EOF once the message is sent and return the response.
+func TestWebSocketProxyMethodOverridePostSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Expose a backend handler that reads the full POST body to
+	// EOF before writing a streamed JSON response and waiting for context
+	// cancellation.
+	methodCh := make(chan string, 1)
+	bodyCh := make(chan string, 1)
+	bodyErrCh := make(chan error, 1)
+	upstreamDone := make(chan struct{})
+	reqPayload := `{"amount":1}`
+	respPayload := `{"result":{"ok":true}}`
+
+	backend := http.HandlerFunc(func(w http.ResponseWriter,
+		r *http.Request) {
+
+		defer close(upstreamDone)
+
+		methodCh <- r.Method
+		bodyBytes, bodyErr := io.ReadAll(r.Body)
+		bodyCh <- string(bodyBytes)
+		bodyErrCh <- bodyErr
+
+		_, err := io.WriteString(w, respPayload+"\n")
+		if err != nil {
+			return
+		}
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+
+		<-r.Context().Done()
+	})
+
+	server := httptest.NewServer(NewWebSocketProxy(
+		backend, btclog.Disabled, 0, 0, nil,
+	))
+	defer server.Close()
+
+	// Act: Dial with ?method=POST, send a single JSON frame, read the
+	// response frame, and close the WebSocket connection.
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, resp, err := websocket.DefaultDialer.Dial(
+		wsURL+"?method=POST", nil,
+	)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	require.NoError(
+		t, conn.WriteMessage(websocket.TextMessage, []byte(reqPayload)),
+	)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	msgType, payload, readErr := conn.ReadMessage()
+
+	closeFrame := websocket.FormatCloseMessage(
+		websocket.CloseNormalClosure, "done",
+	)
+	_ = conn.WriteMessage(websocket.CloseMessage, closeFrame)
+	require.NoError(t, conn.Close())
+
+	// Assert: Verify the upstream received POST, the newline-delimited
+	// request body closed cleanly at EOF, and the response reached the
+	// client.
+	require.NoError(t, readErr)
+	require.Equal(t, websocket.TextMessage, msgType)
+	require.Equal(t, respPayload, string(payload))
+
+	closed := false
+	select {
+	case <-upstreamDone:
+		closed = true
+	case <-time.After(5 * time.Second):
+	}
+	require.True(t, closed, "timed out waiting for upstream cancellation")
+	require.NoError(t, <-bodyErrCh)
+	require.Equal(t, http.MethodPost, <-methodCh)
+	require.Equal(t, reqPayload+"\n", <-bodyCh)
 }

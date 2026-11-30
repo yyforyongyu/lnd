@@ -138,9 +138,9 @@ func (p *WebsocketProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.upgradeToWebSocketProxy(w, r)
 }
 
-// upgradeToWebSocketProxy upgrades the incoming request to a WebSocket, reads
-// one incoming message then streams all responses until either the client or
-// server quit the connection.
+// upgradeToWebSocketProxy upgrades the incoming request to a WebSocket,
+// forwards incoming client messages when the target HTTP method accepts a
+// request body, and streams responses until either side closes the connection.
 func (p *WebsocketProxy) upgradeToWebSocketProxy(w http.ResponseWriter,
 	r *http.Request) {
 
@@ -166,38 +166,20 @@ func (p *WebsocketProxy) upgradeToWebSocketProxy(w http.ResponseWriter,
 	ctx, cancelFn := context.WithCancel(r.Context())
 	defer cancelFn()
 
-	requestForwarder := newRequestForwardingReader()
-	request, err := http.NewRequestWithContext(
-		ctx, r.Method, r.URL.String(), requestForwarder,
-	)
+	request, requestForwarder, err := prepareUpstreamRequest(ctx, r)
 	if err != nil {
 		p.logger.Errorf("WS: error preparing request:", err)
+
 		return
-	}
-
-	// Allow certain headers to be forwarded, either from source headers
-	// or the special Sec-Websocket-Protocol header field.
-	forwardHeaders(r.Header, request.Header)
-
-	// Also allow the target request method to be overwritten, as all
-	// WebSocket establishment calls MUST be GET requests.
-	if m := r.URL.Query().Get(MethodOverrideParam); m != "" {
-		request.Method = m
-	}
-
-	// Is this a call to a client-streaming RPC method?
-	clientStreaming := false
-	for _, pattern := range p.clientStreamingURIs {
-		if pattern.MatchString(r.URL.Path) {
-			clientStreaming = true
-		}
 	}
 
 	responseForwarder := newResponseForwardingWriter()
 	go func() {
 		<-ctx.Done()
 		responseForwarder.Close()
-		requestForwarder.CloseWriter()
+		if requestForwarder != nil {
+			requestForwarder.CloseWriter()
+		}
 	}()
 
 	go func() {
@@ -205,82 +187,9 @@ func (p *WebsocketProxy) upgradeToWebSocketProxy(w http.ResponseWriter,
 		p.backend.ServeHTTP(responseForwarder, request)
 	}()
 
-	// Read loop: Take messages from websocket and write them to the payload
-	// channel. This needs to be its own goroutine because for non-client
-	// streaming RPCs, the requestForwarder.Write() in the second goroutine
-	// will block until the request has fully completed. But for the ping/
-	// pong handler to work, we need to have an active call to
-	// conn.ReadMessage() going on. So we make sure we have such an active
-	// call by starting a second read as soon as the first one has
-	// completed.
-	payloadChannel := make(chan []byte, 1)
-	go func() {
-		defer cancelFn()
-		defer close(payloadChannel)
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
-
-			_, payload, err := conn.ReadMessage()
-			if err != nil {
-				if IsClosedConnError(err) {
-					p.logger.Tracef("WS: socket "+
-						"closed: %v", err)
-					return
-				}
-				p.logger.Errorf("error reading message: %v",
-					err)
-				return
-			}
-
-			select {
-			case payloadChannel <- payload:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-
-	// Forward loop: Take messages from the incoming payload channel and
-	// write them to the http request.
-	go func() {
-		defer cancelFn()
-		for {
-			var payload []byte
-			select {
-			case <-ctx.Done():
-				return
-			case newPayload, more := <-payloadChannel:
-				if !more {
-					p.logger.Infof("WS: incoming payload " +
-						"chan closed")
-					return
-				}
-
-				payload = newPayload
-			}
-
-			_, err := requestForwarder.Write(payload)
-			if err != nil {
-				p.logger.Errorf("WS: error writing message "+
-					"to upstream http server: %v", err)
-				return
-			}
-			_, _ = requestForwarder.Write([]byte{'\n'})
-
-			// The grpc-gateway library uses a different request
-			// reader depending on whether it is a client streaming
-			// RPC or not. For a non-streaming request we need to
-			// close with EOF to signal the request was completed.
-			if !clientStreaming {
-				requestForwarder.CloseWriter()
-			}
-		}
-	}()
+	p.forwardClientMessages(
+		ctx, cancelFn, conn, r.URL.Path, requestForwarder,
+	)
 
 	// Ping write loop: Send a ping message regularly if ping/pong is
 	// enabled.
@@ -360,6 +269,180 @@ func (p *WebsocketProxy) upgradeToWebSocketProxy(w http.ResponseWriter,
 	if err := responseForwarder.Err(); err != nil && !IsClosedConnError(err) {
 		p.logger.Errorf("WS: scanner err: %v", err)
 	}
+}
+
+// prepareUpstreamRequest builds the upstream HTTP request with forwarded
+// headers and the overridden target HTTP method. Bodyless methods (GET and
+// DELETE) use http.NoBody because grpc-gateway v2.29.0 drains non-nil
+// request bodies to EOF before invoking the handler.
+func prepareUpstreamRequest(ctx context.Context,
+	r *http.Request) (*http.Request, *requestForwardingReader, error) {
+
+	// Allow the target request method to be overwritten, as all WebSocket
+	// establishment calls MUST be GET requests.
+	targetMethod := r.Method
+	if m := r.URL.Query().Get(MethodOverrideParam); m != "" {
+		targetMethod = m
+	}
+
+	var (
+		requestBody      io.Reader = http.NoBody
+		requestForwarder *requestForwardingReader
+	)
+
+	// No GET or DELETE binding in lnrpc defines a request body, so only
+	// methods that can carry a body need the streaming pipe forwarder.
+	bodyless := targetMethod == http.MethodGet ||
+		targetMethod == http.MethodDelete
+	if !bodyless {
+		requestForwarder = newRequestForwardingReader()
+		requestBody = requestForwarder
+	}
+
+	// Pass an empty URL string to NewRequestWithContext and copy r.URL
+	// directly so the in-process backend sees the original parsed URL
+	// without re-parsing or triggering SSRF URL-taint checks.
+	request, err := http.NewRequestWithContext(
+		ctx, targetMethod, "", requestBody,
+	)
+	if err != nil {
+		if requestForwarder != nil {
+			requestForwarder.CloseWriter()
+		}
+
+		return nil, nil, err
+	}
+
+	urlCopy := *r.URL
+	request.URL = &urlCopy
+	request.Host = urlCopy.Host
+
+	// Allow certain headers to be forwarded, either from source headers
+	// or the special Sec-Websocket-Protocol header field.
+	forwardHeaders(r.Header, request.Header)
+
+	return request, requestForwarder, nil
+}
+
+// startRequestForwarder launches the goroutine that copies WebSocket payloads
+// into requestForwarder until EOF or context cancellation, closing the writer
+// after the first message for non-client-streaming RPCs.
+func (p *WebsocketProxy) startRequestForwarder(ctx context.Context,
+	cancelFn context.CancelFunc, path string,
+	requestForwarder *requestForwardingReader) chan []byte {
+
+	// Is this a call to a client-streaming RPC method?
+	clientStreaming := false
+	for _, pattern := range p.clientStreamingURIs {
+		if pattern.MatchString(path) {
+			clientStreaming = true
+		}
+	}
+
+	// Forward loop: Take messages from the incoming payload channel and
+	// write them to the http request.
+	payloadChannel := make(chan []byte, 1)
+	go func() {
+		defer cancelFn()
+		for {
+			var payload []byte
+			select {
+			case <-ctx.Done():
+				return
+			case newPayload, more := <-payloadChannel:
+				if !more {
+					p.logger.Infof("WS: incoming payload " +
+						"chan closed")
+
+					return
+				}
+
+				payload = newPayload
+			}
+
+			_, err := requestForwarder.Write(payload)
+			if err != nil {
+				p.logger.Errorf("WS: error writing message "+
+					"to upstream http server: %v", err)
+
+				return
+			}
+			_, _ = requestForwarder.Write([]byte{'\n'})
+
+			// The grpc-gateway library uses a different request
+			// reader depending on whether it is a client streaming
+			// RPC or not. For a non-streaming request we need to
+			// close with EOF to signal the request was completed.
+			if !clientStreaming {
+				requestForwarder.CloseWriter()
+			}
+		}
+	}()
+
+	return payloadChannel
+}
+
+// forwardClientMessages runs the WebSocket read loop until the connection
+// closes and, when requestForwarder is non-nil, streams frames into the
+// upstream request body. Keeping conn.ReadMessage active on bodyless requests
+// ensures ping/pong control frames, read limits, and close frames are handled.
+func (p *WebsocketProxy) forwardClientMessages(ctx context.Context,
+	cancelFn context.CancelFunc, conn *websocket.Conn, path string,
+	requestForwarder *requestForwardingReader) {
+
+	var payloadChannel chan []byte
+	if requestForwarder != nil {
+		payloadChannel = p.startRequestForwarder(
+			ctx, cancelFn, path, requestForwarder,
+		)
+	}
+
+	// Read loop: Take messages from websocket and write them to the payload
+	// channel. This needs to be its own goroutine because for non-client
+	// streaming RPCs, the requestForwarder.Write() in the forward goroutine
+	// will block until the request has fully completed. But for the ping/
+	// pong handler to work, we need to have an active call to
+	// conn.ReadMessage() going on. So we make sure we have such an active
+	// call by starting a second read as soon as the first one has
+	// completed.
+	go func() {
+		defer cancelFn()
+		if payloadChannel != nil {
+			defer close(payloadChannel)
+		}
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+
+			_, payload, err := conn.ReadMessage()
+			if err != nil {
+				if IsClosedConnError(err) {
+					p.logger.Tracef("WS: socket "+
+						"closed: %v", err)
+
+					return
+				}
+				p.logger.Errorf("error reading message: %v",
+					err)
+
+				return
+			}
+
+			if payloadChannel == nil {
+				continue
+			}
+
+			select {
+			case payloadChannel <- payload:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
 }
 
 // forwardHeaders forwards certain allowed header fields from the source request
