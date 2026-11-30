@@ -22,6 +22,24 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet"
 )
 
+// isOwnedDefaultScopeOutput reports whether out belongs to the wallet outside
+// non-default internal key scopes (such as purpose 1017 on KVDB).
+func (b *BtcWallet) isOwnedDefaultScopeOutput(ctx context.Context,
+	out *base.Output) bool {
+
+	if out == nil || !out.IsOurs {
+		return false
+	}
+
+	if len(out.Addresses) > 0 &&
+		b.isInternalScopeKVDBAddr(ctx, out.Addresses[0]) {
+
+		return false
+	}
+
+	return true
+}
+
 // FetchOutpointInfo queries for the WalletController's knowledge of the passed
 // outpoint. If the base wallet determines this output is under its control,
 // then the original txout should be returned. Otherwise, a non-nil error value
@@ -52,7 +70,7 @@ func (b *BtcWallet) FetchOutpointInfo(prevOut *wire.OutPoint) (*lnwallet.Utxo,
 			break
 		}
 	}
-	if matched == nil || !matched.IsOurs {
+	if !b.isOwnedDefaultScopeOutput(ctx, matched) {
 		return nil, base.ErrNotMine
 	}
 
