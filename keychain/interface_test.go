@@ -3,16 +3,18 @@ package keychain
 import (
 	"fmt"
 	"math/rand"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/snacl"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
-	_ "github.com/btcsuite/btcwallet/walletdb/bdb" // Required in order to create the default database.
 	"github.com/davecgh/go-spew/spew"
 	"github.com/stretchr/testify/require"
 )
@@ -25,72 +27,79 @@ var (
 		0x69, 0x49, 0x18, 0x83, 0x31, 0x98, 0x47, 0x53,
 	}
 
-	// testDBTimeout is the wallet db timeout value used in this test.
-	testDBTimeout = time.Second * 10
+	fastScryptOnce sync.Once
 )
 
-func createTestBtcWallet(t testing.TB, coinType uint32) (*wallet.Wallet, error) {
-	// Instruct waddrmgr to use the cranked down scrypt parameters when
-	// creating new wallet encryption keys.
-	fastScrypt := waddrmgr.FastScryptOptions
-	keyGen := func(passphrase *[]byte, config *waddrmgr.ScryptOptions) (
-		*snacl.SecretKey, error) {
+// createTestBtcWallet creates and unlocks a managed SQLite wallet for keychain
+// tests and benchmarks.
+func createTestBtcWallet(t testing.TB) (*wallet.Wallet, error) {
+	// Configure fast scrypt once for both legacy waddrmgr and SQL keyvault
+	// derivation in unit tests and benchmarks.
+	fastScryptOnce.Do(func() {
+		fastScrypt := waddrmgr.FastScryptOptions
+		waddrmgr.DefaultScryptOptions = fastScrypt
+		keyGen := func(passphrase *[]byte, _ *waddrmgr.ScryptOptions) (
+			*snacl.SecretKey, error) {
 
-		return snacl.NewSecretKey(
-			passphrase, fastScrypt.N, fastScrypt.R, fastScrypt.P,
-		)
-	}
-	waddrmgr.SetSecretKeyGen(keyGen)
-
-	// Create a new test wallet that uses fast scrypt as KDF.
-	loader := wallet.NewLoader(
-		&chaincfg.SimNetParams, t.TempDir(), true, testDBTimeout, 0,
-	)
-
-	pass := []byte("test")
-
-	baseWallet, err := loader.CreateNewWallet(
-		pass, pass, testHDSeed[:], time.Time{},
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	// Start the wallet locker so the fixture can unlock the newly
-	// created wallet and clean up its workers after the test.
-	baseWallet.StartDeprecated()
-	t.Cleanup(func() {
-		baseWallet.StopDeprecated()
-		baseWallet.WaitForShutdown()
-	})
-
-	if err := baseWallet.UnlockDeprecated(pass, nil); err != nil {
-		return nil, err
-	}
-
-	// Construct the key scope required to derive keys for the chose
-	// coinType.
-	chainKeyScope := waddrmgr.KeyScope{
-		Purpose: BIP0043Purpose,
-		Coin:    coinType,
-	}
-
-	// We'll now ensure that the KeyScope: (1017, coinType) exists within
-	// the internal waddrmgr. We'll need this in order to properly generate
-	// the keys required for signing various contracts.
-	_, err = baseWallet.AddrManager().FetchScopedKeyManager(chainKeyScope)
-	if err != nil {
-		_, err = baseWallet.AddScopeManager(
-			chainKeyScope, lightningAddrSchema,
-		)
-		if err != nil {
-			return nil, err
+			return snacl.NewSecretKey(
+				passphrase, fastScrypt.N, fastScrypt.R,
+				fastScrypt.P,
+			)
 		}
+		waddrmgr.SetSecretKeyGen(keyGen)
+	})
+
+	ctx := t.Context()
+	// Keep the shared event fixture, but report SimNet's genesis to
+	// match the wallet's network identity.
+	chainSrc := bwmock.NewGenesisChain(t, true)
+	genesis := chaincfg.SimNetParams.GenesisHash
+	chainSrc.On("GetBestBlock").Unset()
+	chainSrc.On("GetBestBlock").Return(genesis, int32(0), nil).Maybe()
+	chainSrc.On("GetBlockHash", int64(0)).Unset()
+	chainSrc.On("GetBlockHash", int64(0)).Return(genesis, nil).Maybe()
+	chainSrc.On("GetBlockHeader", genesis).Return(
+		&chaincfg.SimNetParams.GenesisBlock.Header, nil,
+	).Maybe()
+
+	mgr, err := wallet.NewManager(ctx, wallet.ManagerConfig{
+		Backend:     wallet.DBBackendSQLite,
+		DataSource:  filepath.Join(t.TempDir(), "wallet.sqlite"),
+		ChainParams: chaincfg.SimNetParams,
+		ChainSource: chainSrc,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := mgr.Start(ctx); err != nil {
+		return nil, err
 	}
 
 	t.Cleanup(func() {
-		baseWallet.LockDeprecated()
+		_ = mgr.Stop()
 	})
+
+	pass := []byte("test-passphrase")
+	baseWallet, err := mgr.Create(wallet.CreateWalletParams{
+		Name:              "default",
+		Mode:              wallet.ModeImportSeed,
+		Seed:              testHDSeed[:],
+		Birthday:          time.Now(),
+		PubPassphrase:     pass,
+		PrivatePassphrase: pass,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	err = baseWallet.Unlock(ctx, wallet.UnlockRequest{
+		Passphrase: pass,
+		Timeout:    -1,
+	})
+	if err != nil {
+		return nil, err
+	}
 
 	return baseWallet, nil
 }
@@ -103,7 +112,7 @@ func assertEqualKeyLocator(t *testing.T, a, b KeyLocator) {
 	}
 }
 
-// secretKeyRingConstructor is a function signature that's used as a generic
+// keyRingConstructor is a function signature that's used as a generic
 // constructor for various implementations of the KeyRing interface. A string
 // naming the returned interface, and the KeyRing interface itself are to be
 // returned.
@@ -116,7 +125,7 @@ func TestKeyRingDerivation(t *testing.T) {
 
 	keyRingImplementations := []keyRingConstructor{
 		func() (string, KeyRing, error) {
-			wallet, err := createTestBtcWallet(t, CoinTypeBitcoin)
+			wallet, err := createTestBtcWallet(t)
 			require.NoError(t, err)
 
 			keyRing := NewBtcWalletKeyRing(wallet, CoinTypeBitcoin)
@@ -124,7 +133,7 @@ func TestKeyRingDerivation(t *testing.T) {
 			return "btcwallet", keyRing, nil
 		},
 		func() (string, KeyRing, error) {
-			wallet, err := createTestBtcWallet(t, CoinTypeTestnet)
+			wallet, err := createTestBtcWallet(t)
 			require.NoError(t, err)
 
 			keyRing := NewBtcWalletKeyRing(wallet, CoinTypeTestnet)
@@ -140,10 +149,7 @@ func TestKeyRingDerivation(t *testing.T) {
 	// adheres to our nominal specification.
 	for _, keyRingConstructor := range keyRingImplementations {
 		keyRingName, keyRing, err := keyRingConstructor()
-		if err != nil {
-			t.Fatalf("unable to create key ring %v: %v", keyRingName,
-				err)
-		}
+		require.NoError(t, err)
 
 		success := t.Run(fmt.Sprintf("%v", keyRingName), func(t *testing.T) {
 			// First, we'll ensure that we're able to derive keys
@@ -169,12 +175,9 @@ func TestKeyRingDerivation(t *testing.T) {
 				}
 				firstKeyDesc, err := keyRing.DeriveKey(keyLoc)
 				require.NoError(t, err)
-				if !keyDesc.PubKey.IsEqual(firstKeyDesc.PubKey) {
-					t.Fatalf("mismatched keys: expected %x, "+
-						"got %x",
-						keyDesc.PubKey.SerializeCompressed(),
-						firstKeyDesc.PubKey.SerializeCompressed())
-				}
+				require.True(t, keyDesc.PubKey.IsEqual(
+					firstKeyDesc.PubKey,
+				))
 				assertEqualKeyLocator(t,
 					KeyLocator{
 						Family: keyFam,
@@ -236,7 +239,7 @@ func TestSecretKeyRingDerivation(t *testing.T) {
 
 	secretKeyRingImplementations := []secretKeyRingConstructor{
 		func() (string, SecretKeyRing, error) {
-			wallet, err := createTestBtcWallet(t, CoinTypeBitcoin)
+			wallet, err := createTestBtcWallet(t)
 			require.NoError(t, err)
 
 			keyRing := NewBtcWalletKeyRing(wallet, CoinTypeBitcoin)
@@ -244,7 +247,7 @@ func TestSecretKeyRingDerivation(t *testing.T) {
 			return "btcwallet", keyRing, nil
 		},
 		func() (string, SecretKeyRing, error) {
-			wallet, err := createTestBtcWallet(t, CoinTypeTestnet)
+			wallet, err := createTestBtcWallet(t)
 			require.NoError(t, err)
 
 			keyRing := NewBtcWalletKeyRing(wallet, CoinTypeTestnet)
@@ -258,10 +261,7 @@ func TestSecretKeyRingDerivation(t *testing.T) {
 	// adheres to our nominal specification.
 	for _, secretKeyRingConstructor := range secretKeyRingImplementations {
 		keyRingName, secretKeyRing, err := secretKeyRingConstructor()
-		if err != nil {
-			t.Fatalf("unable to create secret key ring %v: %v",
-				keyRingName, err)
-		}
+		require.NoError(t, err)
 
 		success := t.Run(fmt.Sprintf("%v", keyRingName), func(t *testing.T) {
 			// For, each key family, we'll ensure that we're able
@@ -287,22 +287,16 @@ func TestSecretKeyRingDerivation(t *testing.T) {
 				// With the public key derive, ensure that
 				// we're able to obtain the corresponding
 				// private key correctly.
-				privKey, err := secretKeyRing.DerivePrivKey(KeyDescriptor{
-					KeyLocator: keyLoc,
-				})
-				if err != nil {
-					t.Fatalf("unable to derive priv "+
-						"(fam=%v, index=%v): %v", keyLoc.Family,
-						keyLoc.Index, err)
-				}
+				privKey, err := secretKeyRing.DerivePrivKey(
+					KeyDescriptor{KeyLocator: keyLoc},
+				)
+				require.NoError(t, err)
 
 				// Finally, ensure that the keys match up
 				// properly.
-				if !pubKeyDesc.PubKey.IsEqual(privKey.PubKey()) {
-					t.Fatalf("pubkeys mismatched: expected %x, got %x",
-						pubKeyDesc.PubKey.SerializeCompressed(),
-						privKey.PubKey().SerializeCompressed())
-				}
+				require.True(t, pubKeyDesc.PubKey.IsEqual(
+					privKey.PubKey(),
+				))
 
 				// Next, we'll test that we're able to derive a
 				// key given only the public key and key
@@ -311,7 +305,7 @@ func TestSecretKeyRingDerivation(t *testing.T) {
 				// Derive a new key from the key ring.
 				keyDesc, err := secretKeyRing.DeriveNextKey(keyFam)
 				if err != nil {
-					t.Fatalf("unable to derive key: %v", err)
+					t.Fatalf("derive key: %v", err)
 				}
 
 				// We'll now construct a key descriptor that
@@ -332,11 +326,9 @@ func TestSecretKeyRingDerivation(t *testing.T) {
 
 				// Having to resort to scanning, we should be
 				// able to find the target public key.
-				if !keyDesc.PubKey.IsEqual(privKey.PubKey()) {
-					t.Fatalf("pubkeys mismatched: expected %x, got %x",
-						pubKeyDesc.PubKey.SerializeCompressed(),
-						privKey.PubKey().SerializeCompressed())
-				}
+				require.True(t, keyDesc.PubKey.IsEqual(
+					privKey.PubKey(),
+				))
 
 				// We'll try again, but this time with an
 				// unknown public key.
@@ -350,10 +342,7 @@ func TestSecretKeyRingDerivation(t *testing.T) {
 				_, err = secretKeyRing.DerivePrivKey(
 					keyDesc,
 				)
-				if err != ErrCannotDerivePrivKey {
-					t.Fatalf("expected %T, instead got %v",
-						ErrCannotDerivePrivKey, err)
-				}
+				require.ErrorIs(t, err, ErrCannotDerivePrivKey)
 
 				// TODO(roasbeef): scalar mult once integrated
 			}
