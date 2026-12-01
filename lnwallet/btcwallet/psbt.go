@@ -7,9 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/psbt/v2"
@@ -177,6 +177,131 @@ func (b *BtcWallet) FundPsbt(packet *psbt.Packet, minConfs int32,
 	return result.ChangeIndex, nil
 }
 
+// isNonMatchingOriginErr reports whether err indicates that rawPath belongs to
+// an absent, watch-only, or invalid-child co-signer key rather than an
+// operational Store or vault failure.
+func isNonMatchingOriginErr(err error) bool {
+	return keychain.IsAccountNotFoundErr(err) ||
+		errors.Is(err, wallet.ErrWatchOnlyAccount) ||
+		errors.Is(err, hdkeychain.ErrInvalidChild)
+}
+
+// psbtOriginMatch captures the resolved wallet path, base public key, and
+// computed tweak for a spendable PSBT origin owned by this wallet.
+type psbtOriginMatch struct {
+	walletPath wallet.BIP32Path
+	basePub    *btcec.PublicKey
+	tweak      wallet.KeyTweak
+}
+
+// evaluateSpendablePsbtOrigin checks whether rawPath resolves to a spendable
+// key in this wallet whose untweaked public key matches wantKey and returns
+// the matched origin details.
+func (b *BtcWallet) evaluateSpendablePsbtOrigin(ctx context.Context, idx int,
+	rawPath []uint32, wantKey []byte, taproot bool,
+	doubleTweak *btcec.PrivateKey,
+	singleKeyTweak wallet.KeyTweak) (psbtOriginMatch, bool, error) {
+
+	walletPath, err := b.resolveBIP32Path(rawPath)
+	if err != nil {
+		return psbtOriginMatch{}, false, nil
+	}
+
+	derivedPub, err := b.deriveSpendablePubKeyByBIP32Path(ctx, walletPath)
+	if err != nil {
+		if isNonMatchingOriginErr(err) {
+			return psbtOriginMatch{}, false, nil
+		}
+
+		return psbtOriginMatch{}, false, err
+	}
+
+	compressed := derivedPub.SerializeCompressed()
+	keyMatches := bytes.Equal(compressed, wantKey)
+	if taproot {
+		keyMatches = bytes.Equal(compressed[1:], wantKey)
+	}
+	if !keyMatches {
+		return psbtOriginMatch{}, false, nil
+	}
+
+	candTweak := singleKeyTweak
+	if doubleTweak != nil {
+		candTweak, err = buildKeyTweak(derivedPub, nil, doubleTweak)
+		if err != nil {
+			return psbtOriginMatch{}, false, fmt.Errorf(
+				"input %d invalid key tweak: %w", idx, err,
+			)
+		}
+	}
+
+	return psbtOriginMatch{
+		walletPath: walletPath,
+		basePub:    derivedPub,
+		tweak:      candTweak,
+	}, true, nil
+}
+
+// ensurePsbtChainAccounts ensures any purpose-1017 key-family accounts
+// referenced by in's derivation records exist on spendable wallets before
+// delegating to Wallet.SignPsbt.
+func (b *BtcWallet) ensurePsbtChainAccounts(ctx context.Context,
+	in *psbt.PInput, ensured map[uint32]struct{}) error {
+
+	if b.wallet.IsWatchOnly() {
+		return nil
+	}
+
+	ensurePath := func(rawPath []uint32) error {
+		walletPath, err := b.resolveBIP32Path(rawPath)
+		if err != nil || walletPath.KeyScope != b.chainKeyScope {
+			return nil
+		}
+
+		acct := walletPath.DerivationPath.Account
+		if _, ok := ensured[acct]; ok {
+			return nil
+		}
+
+		if err := b.ensureChainAccount(ctx, acct); err != nil {
+			return err
+		}
+		ensured[acct] = struct{}{}
+
+		return nil
+	}
+
+	for _, d := range in.Bip32Derivation {
+		if err := ensurePath(d.Bip32Path); err != nil {
+			return err
+		}
+	}
+	for _, d := range in.TaprootBip32Derivation {
+		if err := ensurePath(d.Bip32Path); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// extractPsbtInputTweaks parses proprietary single or double key tweaks from
+// in.Unknowns.
+func extractPsbtInputTweaks(in *psbt.PInput) ([]byte, *btcec.PrivateKey) {
+	for _, u := range in.Unknowns {
+		if bytes.Equal(u.Key, PsbtKeyTypeInputSignatureTweakSingle) {
+			return u.Value, nil
+		}
+		if bytes.Equal(u.Key, PsbtKeyTypeInputSignatureTweakDouble) {
+			doubleTweak, _ := btcec.PrivKeyFromBytes(u.Value)
+
+			return nil, doubleTweak
+		}
+	}
+
+	return nil, nil
+}
+
 // SignPsbt expects a partial transaction with all inputs and outputs fully
 // declared and tries to sign all unsigned inputs that have all required fields
 // (UTXO information, BIP32 derivation information, witness or sig scripts) set.
@@ -188,236 +313,167 @@ func (b *BtcWallet) FundPsbt(packet *psbt.Packet, minConfs int32,
 // input/output/fee value validation, PSBT finalization). Any input that is
 // incomplete will be skipped.
 func (b *BtcWallet) SignPsbt(packet *psbt.Packet) ([]uint32, error) {
-	// In signedInputs we return the indices of psbt inputs that were signed
-	// by our wallet. This way the caller can check if any inputs were signed.
-	var signedInputs []uint32
-
-	// Let's check that this is actually something we can and want to sign.
-	// We need at least one input and one output. In addition each
-	// input needs nonWitness Utxo or witness Utxo data specified.
 	err := psbt.InputsReadyToSign(packet)
 	if err != nil {
 		return nil, err
 	}
 
-	// Go through each input that doesn't have final witness data attached
-	// to it already and try to sign it. If there is nothing more to sign or
-	// there are inputs that we don't know how to sign, we won't return any
-	// error. So it's possible we're not the final signer.
-	tx := packet.UnsignedTx
-	prevOutputFetcher, err := wallet.PsbtPrevOutputFetcher(packet)
+	ctx := context.Background()
+
+	var (
+		walletTweaks map[int]wallet.KeyTweak
+		ensuredAccts = make(map[uint32]struct{})
+	)
+	for idx := range packet.Inputs {
+		in := &packet.Inputs[idx]
+		if len(in.FinalScriptSig) > 0 ||
+			len(in.FinalScriptWitness) > 0 {
+
+			continue
+		}
+		if len(in.Bip32Derivation) == 0 &&
+			len(in.TaprootBip32Derivation) == 0 {
+
+			continue
+		}
+
+		// Initialize locally spendable Lightning accounts before the
+		// wallet resolves input origins against its account store.
+		if err := b.ensurePsbtChainAccounts(ctx, in, ensuredAccts); err != nil {
+			return nil, err
+		}
+
+		singleTweak, doubleTweak := extractPsbtInputTweaks(in)
+		var tweak wallet.KeyTweak
+		if singleTweak != nil {
+			tweak, err = buildKeyTweak(nil, singleTweak, nil)
+			if err != nil {
+				return nil, fmt.Errorf(
+					"input %d invalid key tweak: %w", idx, err,
+				)
+			}
+		} else if doubleTweak != nil {
+			// A revocation tweak requires the untweaked local public
+			// key. Use the same origin checks for both script families.
+			for _, origin := range in.Bip32Derivation {
+				match, ok, err := b.evaluateSpendablePsbtOrigin(
+					ctx, idx, origin.Bip32Path, origin.PubKey,
+					false, doubleTweak, tweak,
+				)
+				if err != nil {
+					return nil, err
+				}
+				if ok {
+					tweak = match.tweak
+					break
+				}
+			}
+			if tweak == (wallet.KeyTweak{}) {
+				for _, origin := range in.TaprootBip32Derivation {
+					match, ok, err := b.evaluateSpendablePsbtOrigin(
+						ctx, idx, origin.Bip32Path, origin.XOnlyPubKey,
+						true, doubleTweak, tweak,
+					)
+					if err != nil {
+						return nil, err
+					}
+					if ok {
+						tweak = match.tweak
+						break
+					}
+				}
+			}
+		}
+
+		if tweak != (wallet.KeyTweak{}) {
+			if walletTweaks == nil {
+				walletTweaks = make(map[int]wallet.KeyTweak)
+			}
+			walletTweaks[idx] = tweak
+		}
+	}
+
+	res, err := b.wallet.SignPsbt(ctx, &wallet.SignPsbtParams{
+		Packet:      packet,
+		InputTweaks: walletTweaks,
+	})
 	if err != nil {
 		return nil, err
 	}
-	sigHashes := txscript.NewTxSigHashes(tx, prevOutputFetcher)
-	for idx := range tx.TxIn {
-		in := &packet.Inputs[idx]
 
-		// We can only sign if we have UTXO information available. Since
-		// we don't finalize, we just skip over any input that we know
-		// we can't do anything with. Since we only support signing
-		// witness inputs, we only look at the witness UTXO being set.
-		if in.WitnessUtxo == nil {
-			continue
-		}
+	signedInputs := slices.Clone(res.SignedInputs)
+	slices.Sort(signedInputs)
 
-		// Skip this input if it's got final witness data attached.
-		if len(in.FinalScriptWitness) > 0 {
-			continue
-		}
-
-		// Skip this input if there is no BIP32 derivation info
-		// available.
-		if len(in.Bip32Derivation) == 0 {
-			continue
-		}
-
-		// TODO(guggero): For multisig, we'll need to find out what key
-		// to use and there should be multiple derivation paths in the
-		// BIP32 derivation field.
-
-		// Let's try and derive the key now. This method will decide if
-		// it's a BIP49/84 key for normal on-chain funds or a key of the
-		// custom purpose 1017 key scope.
-		derivationInfo := in.Bip32Derivation[0]
-		walletPath, err := b.resolveBIP32Path(derivationInfo.Bip32Path)
-		if err != nil {
-			log.Warnf("SignPsbt: Skipping input %d, error "+
-				"resolving signing path: %v", idx, err)
-			continue
-		}
-		privKey, err := b.derivePrivKeyByBIP32Path(
-			context.Background(), walletPath,
-		)
-		if err != nil {
-			log.Warnf("SignPsbt: Skipping input %d, error "+
-				"deriving signing key: %v", idx, err)
-			continue
-		}
-
-		// We need to make sure we actually derived the key that was
-		// expected to be derived.
-		pubKeysEqual := bytes.Equal(
-			derivationInfo.PubKey,
-			privKey.PubKey().SerializeCompressed(),
-		)
-		if !pubKeysEqual {
-			log.Warnf("SignPsbt: Skipping input %d, derived "+
-				"public key %x does not match bip32 "+
-				"derivation info public key %x", idx,
-				privKey.PubKey().SerializeCompressed(),
-				derivationInfo.PubKey)
-			continue
-		}
-
-		// Do we need to tweak anything? Single or double tweaks are
-		// sent as custom/proprietary fields in the PSBT input section.
-		privKey = maybeTweakPrivKeyPsbt(in.Unknowns, privKey)
-
-		// What kind of signature is expected from us and do we have all
-		// information we need?
-		signMethod, err := validateSigningMethod(in)
-		if err != nil {
-			return nil, err
-		}
-
-		switch signMethod {
-		// For p2wkh, np2wkh and p2wsh.
-		case input.WitnessV0SignMethod:
-			err = signSegWitV0(in, tx, sigHashes, idx, privKey)
-
-		// For p2tr BIP0086 key spend only.
-		case input.TaprootKeySpendBIP0086SignMethod:
-			rootHash := make([]byte, 0)
-			err = signSegWitV1KeySpend(
-				in, tx, sigHashes, idx, privKey, rootHash,
-			)
-
-		// For p2tr with script commitment key spend path.
-		case input.TaprootKeySpendSignMethod:
-			rootHash := in.TaprootMerkleRoot
-			err = signSegWitV1KeySpend(
-				in, tx, sigHashes, idx, privKey, rootHash,
-			)
-
-		// For p2tr script spend path.
-		case input.TaprootScriptSpendSignMethod:
-			leafScript := in.TaprootLeafScript[0]
-			leaf := txscript.TapLeaf{
-				LeafVersion: leafScript.LeafVersion,
-				Script:      leafScript.Script,
-			}
-			err = signSegWitV1ScriptSpend(
-				in, tx, sigHashes, idx, privKey, leaf,
-			)
-
-		default:
-			err = fmt.Errorf("unsupported signing method for "+
-				"PSBT signing: %v", signMethod)
-		}
-		if err != nil {
-			return nil, err
-		}
-		signedInputs = append(signedInputs, uint32(idx))
-	}
 	return signedInputs, nil
 }
 
-// validateSigningMethod attempts to detect the signing method that is required
-// to sign for the given PSBT input and makes sure all information is available
-// to do so.
+// validateSigningMethod validates the taproot metadata needed to estimate
+// the witness size of a key or script spend.
 func validateSigningMethod(in *psbt.PInput) (input.SignMethod, error) {
-	script, err := txscript.ParsePkScript(in.WitnessUtxo.PkScript)
-	if err != nil {
-		return 0, fmt.Errorf("error detecting signing method, "+
-			"couldn't parse pkScript: %v", err)
+	if len(in.TaprootBip32Derivation) == 0 {
+		return 0, fmt.Errorf("cannot sign for taproot input " +
+			"without taproot BIP0032 derivation info")
 	}
 
-	switch script.Class() {
-	case txscript.WitnessV0PubKeyHashTy, txscript.ScriptHashTy,
-		txscript.WitnessV0ScriptHashTy:
+	// Currently, we only support creating one signature per input.
+	//
+	// TODO(guggero): Should we support signing multiple paths at
+	// the same time? What are the performance and security
+	// implications?
+	if len(in.TaprootBip32Derivation) > 1 {
+		return 0, fmt.Errorf("unsupported multiple taproot " +
+			"BIP0032 derivation info found, can only " +
+			"sign for one at a time")
+	}
 
-		return input.WitnessV0SignMethod, nil
-
-	case txscript.WitnessV1TaprootTy:
-		if len(in.TaprootBip32Derivation) == 0 {
-			return 0, fmt.Errorf("cannot sign for taproot input " +
-				"without taproot BIP0032 derivation info")
+	derivation := in.TaprootBip32Derivation[0]
+	switch {
+	case len(derivation.LeafHashes) == 0:
+		// Key spends have the same witness size with or without
+		// a merkle root. A supplied root must be a full hash.
+		rootLen := len(in.TaprootMerkleRoot)
+		if rootLen != 0 && rootLen != sha256.Size {
+			return 0, fmt.Errorf("invalid taproot merkle "+
+				"root length, got %d expected %d",
+				rootLen, sha256.Size)
 		}
 
-		// Currently, we only support creating one signature per input.
-		//
-		// TODO(guggero): Should we support signing multiple paths at
-		// the same time? What are the performance and security
-		// implications?
-		if len(in.TaprootBip32Derivation) > 1 {
-			return 0, fmt.Errorf("unsupported multiple taproot " +
-				"BIP0032 derivation info found, can only " +
-				"sign for one at a time")
+		return input.TaprootKeySpendSignMethod, nil
+
+	// Currently, we only support signing for one leaf at a time.
+	//
+	// TODO(guggero): Should we support signing multiple paths at
+	// the same time? What are the performance and security
+	// implications?
+	case len(derivation.LeafHashes) == 1:
+		// If we're supposed to be signing for a leaf hash, we
+		// also expect the leaf script that hashes to that hash
+		// in the appropriate field.
+		if len(in.TaprootLeafScript) != 1 {
+			return 0, fmt.Errorf("specified leaf hash in " +
+				"taproot BIP0032 derivation but " +
+				"missing taproot leaf script")
 		}
 
-		derivation := in.TaprootBip32Derivation[0]
-		switch {
-		// No leaf hashes means this is the internal key we're signing
-		// with, so it's a key spend. And no merkle root means this is
-		// a BIP0086 output we're signing for.
-		case len(derivation.LeafHashes) == 0 &&
-			len(in.TaprootMerkleRoot) == 0:
-
-			return input.TaprootKeySpendBIP0086SignMethod, nil
-
-		// A non-empty merkle root means we committed to a taproot hash
-		// that we need to use in the tap tweak.
-		case len(derivation.LeafHashes) == 0:
-			// Getting here means the merkle root isn't empty, but
-			// is it exactly the length we need?
-			if len(in.TaprootMerkleRoot) != sha256.Size {
-				return 0, fmt.Errorf("invalid taproot merkle "+
-					"root length, got %d expected %d",
-					len(in.TaprootMerkleRoot), sha256.Size)
-			}
-
-			return input.TaprootKeySpendSignMethod, nil
-
-		// Currently, we only support signing for one leaf at a time.
-		//
-		// TODO(guggero): Should we support signing multiple paths at
-		// the same time? What are the performance and security
-		// implications?
-		case len(derivation.LeafHashes) == 1:
-			// If we're supposed to be signing for a leaf hash, we
-			// also expect the leaf script that hashes to that hash
-			// in the appropriate field.
-			if len(in.TaprootLeafScript) != 1 {
-				return 0, fmt.Errorf("specified leaf hash in " +
-					"taproot BIP0032 derivation but " +
-					"missing taproot leaf script")
-			}
-
-			leafScript := in.TaprootLeafScript[0]
-			leaf := txscript.TapLeaf{
-				LeafVersion: leafScript.LeafVersion,
-				Script:      leafScript.Script,
-			}
-			leafHash := leaf.TapHash()
-			if !bytes.Equal(leafHash[:], derivation.LeafHashes[0]) {
-				return 0, fmt.Errorf("specified leaf hash in" +
-					"taproot BIP0032 derivation but " +
-					"corresponding taproot leaf script " +
-					"was not found")
-			}
-
-			return input.TaprootScriptSpendSignMethod, nil
-
-		default:
-			return 0, fmt.Errorf("unsupported number of leaf " +
-				"hashes in taproot BIP0032 derivation info, " +
-				"can only sign for one at a time")
+		leafScript := in.TaprootLeafScript[0]
+		leaf := txscript.TapLeaf{
+			LeafVersion: leafScript.LeafVersion,
+			Script:      leafScript.Script,
 		}
+		leafHash := leaf.TapHash()
+		if !bytes.Equal(leafHash[:], derivation.LeafHashes[0]) {
+			return 0, fmt.Errorf("specified leaf hash in" +
+				"taproot BIP0032 derivation but " +
+				"corresponding taproot leaf script " +
+				"was not found")
+		}
+
+		return input.TaprootScriptSpendSignMethod, nil
 
 	default:
-		return 0, fmt.Errorf("unsupported script class for signing "+
-			"PSBT: %v", script.Class())
+		return 0, fmt.Errorf("unsupported number of leaf " +
+			"hashes in taproot BIP0032 derivation info, " +
+			"can only sign for one at a time")
 	}
 }
 
@@ -450,24 +506,13 @@ func EstimateInputWeight(in *psbt.PInput, w *input.TxWeightEstimator) error {
 				"method: %w", err)
 		}
 
-		switch signMethod {
-		// For p2tr key spend paths.
-		case input.TaprootKeySpendBIP0086SignMethod,
-			input.TaprootKeySpendSignMethod:
-
-			w.AddTaprootKeySpendInput(in.SighashType)
-
-		// For p2tr script spend path.
-		case input.TaprootScriptSpendSignMethod:
+		if signMethod == input.TaprootScriptSpendSignMethod {
 			return fmt.Errorf("P2TR inputs are not supported, "+
 				"cannot estimate witness size for script "+
 				"spend: %w",
 				ErrScriptSpendFeeEstimationUnsupported)
-
-		default:
-			return fmt.Errorf("unsupported signing method for "+
-				"PSBT signing: %v", signMethod)
 		}
+		w.AddTaprootKeySpendInput(in.SighashType)
 
 	default:
 		return fmt.Errorf("unknown input type for script %x: %w",
@@ -475,135 +520,6 @@ func EstimateInputWeight(in *psbt.PInput, w *input.TxWeightEstimator) error {
 	}
 
 	return nil
-}
-
-// SignSegWitV0 attempts to generate a signature for a SegWit version 0 input
-// and stores it in the PartialSigs (and FinalScriptSig for np2wkh addresses)
-// field.
-func signSegWitV0(in *psbt.PInput, tx *wire.MsgTx,
-	sigHashes *txscript.TxSigHashes, idx int,
-	privKey *btcec.PrivateKey) error {
-
-	pubKeyBytes := privKey.PubKey().SerializeCompressed()
-
-	// Extract the correct witness and/or legacy scripts now, depending on
-	// the type of input we sign. The txscript package has the peculiar
-	// requirement that the PkScript of a P2PKH must be given as the witness
-	// script in order for it to arrive at the correct sighash. That's why
-	// we call it subScript here instead of witness script.
-	subScript := prepareScriptsV0(in)
-
-	// We have everything we need for signing the input now.
-	sig, err := txscript.RawTxInWitnessSignature(
-		tx, sigHashes, idx, in.WitnessUtxo.Value, subScript,
-		in.SighashType, privKey,
-	)
-	if err != nil {
-		return fmt.Errorf("error signing input %d: %w", idx, err)
-	}
-	in.PartialSigs = append(in.PartialSigs, &psbt.PartialSig{
-		PubKey:    pubKeyBytes,
-		Signature: sig,
-	})
-
-	return nil
-}
-
-// signSegWitV1KeySpend attempts to generate a signature for a SegWit version 1
-// (p2tr) input and stores it in the TaprootKeySpendSig field.
-func signSegWitV1KeySpend(in *psbt.PInput, tx *wire.MsgTx,
-	sigHashes *txscript.TxSigHashes, idx int, privKey *btcec.PrivateKey,
-	tapscriptRootHash []byte) error {
-
-	rawSig, err := txscript.RawTxInTaprootSignature(
-		tx, sigHashes, idx, in.WitnessUtxo.Value,
-		in.WitnessUtxo.PkScript, tapscriptRootHash, in.SighashType,
-		privKey,
-	)
-	if err != nil {
-		return fmt.Errorf("error signing taproot input %d: %w", idx,
-			err)
-	}
-
-	in.TaprootKeySpendSig = rawSig
-
-	return nil
-}
-
-// signSegWitV1ScriptSpend attempts to generate a signature for a SegWit version
-// 1 (p2tr) input and stores it in the TaprootScriptSpendSig field.
-func signSegWitV1ScriptSpend(in *psbt.PInput, tx *wire.MsgTx,
-	sigHashes *txscript.TxSigHashes, idx int, privKey *btcec.PrivateKey,
-	leaf txscript.TapLeaf) error {
-
-	rawSig, err := txscript.RawTxInTapscriptSignature(
-		tx, sigHashes, idx, in.WitnessUtxo.Value,
-		in.WitnessUtxo.PkScript, leaf, in.SighashType, privKey,
-	)
-	if err != nil {
-		return fmt.Errorf("error signing taproot script input %d: %w",
-			idx, err)
-	}
-
-	leafHash := leaf.TapHash()
-	in.TaprootScriptSpendSig = append(
-		in.TaprootScriptSpendSig, &psbt.TaprootScriptSpendSig{
-			XOnlyPubKey: in.TaprootBip32Derivation[0].XOnlyPubKey,
-			LeafHash:    leafHash[:],
-			// We snip off the sighash flag from the end (if it was
-			// specified in the first place.)
-			Signature: rawSig[:schnorr.SignatureSize],
-			SigHash:   in.SighashType,
-		},
-	)
-
-	return nil
-}
-
-// prepareScriptsV0 returns the appropriate witness v0 and/or legacy scripts,
-// depending on the type of input that should be signed.
-func prepareScriptsV0(in *psbt.PInput) []byte {
-	switch {
-	// It's a NP2WKH input:
-	case len(in.RedeemScript) > 0:
-		return in.RedeemScript
-
-	// It's a P2WSH input:
-	case len(in.WitnessScript) > 0:
-		return in.WitnessScript
-
-	// It's a P2WKH input:
-	default:
-		return in.WitnessUtxo.PkScript
-	}
-}
-
-// maybeTweakPrivKeyPsbt examines if there are any tweak parameters given in the
-// custom/proprietary PSBT fields and may perform a mapping on the passed
-// private key in order to utilize the tweaks, if populated.
-func maybeTweakPrivKeyPsbt(unknowns []*psbt.Unknown,
-	privKey *btcec.PrivateKey) *btcec.PrivateKey {
-
-	// There can be other custom/unknown keys in a PSBT that we just ignore.
-	// Key tweaking is optional and only one tweak (single _or_ double) can
-	// ever be applied (at least for any use cases described in the BOLT
-	// spec).
-	for _, u := range unknowns {
-		if bytes.Equal(u.Key, PsbtKeyTypeInputSignatureTweakSingle) {
-			return input.TweakPrivKey(privKey, u.Value)
-		}
-
-		if bytes.Equal(u.Key, PsbtKeyTypeInputSignatureTweakDouble) {
-			doubleTweakKey, _ := btcec.PrivKeyFromBytes(
-				u.Value,
-			)
-			return input.DeriveRevocationPrivKey(
-				privKey, doubleTweakKey,
-			)
-		}
-	}
-
-	return privKey
 }
 
 // FinalizePsbt expects a partial transaction with all inputs and outputs fully
