@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/pprof"
 	"os"
+	"path/filepath"
 	"runtime"
 	runtimePprof "runtime/pprof"
 	"strconv"
@@ -1007,9 +1008,15 @@ func createWalletUnlockerService(cfg *Config) *walletunlocker.UnlockerService {
 		cfg.AdminMacPath, cfg.ReadMacPath, cfg.InvoiceMacPath,
 	}
 
+	// Give Bolt discovery the path for a non-creating open.
+	var boltPath string
+	if cfg.DB.Backend == lncfg.BoltBackend {
+		boltPath = filepath.Join(cfg.networkDir, lncfg.WalletDBName)
+	}
+
 	return walletunlocker.New(
 		cfg.ActiveNetParams.Params, macaroonFiles,
-		cfg.ResetWalletTransactions, nil,
+		cfg.ResetWalletTransactions, boltPath,
 	)
 }
 
