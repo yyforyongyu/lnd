@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"sync"
 	"time"
 
@@ -1024,4 +1025,169 @@ func (u *UnlockerService) CreateDefaultWallet(ctx context.Context, publicPw,
 	}
 
 	return mgr, w, nil
+}
+
+// buildWatchOnlyInitialAccounts converts RPC watch-only account xpubs into
+// deterministic wallet.ImportAccountParams entries for ModeShell creation.
+func buildWatchOnlyInitialAccounts(
+	initMsg *WalletInitMsg) ([]wallet.ImportAccountParams, error) {
+
+	scopes := make(
+		[]waddrmgr.ScopedIndex, 0, len(initMsg.WatchOnlyAccounts),
+	)
+	for scope := range initMsg.WatchOnlyAccounts {
+		scopes = append(scopes, scope)
+	}
+
+	sort.Slice(scopes, func(i, j int) bool {
+		if scopes[i].Scope.Purpose == scopes[j].Scope.Purpose {
+			if scopes[i].Scope.Coin == scopes[j].Scope.Coin {
+				return scopes[i].Index < scopes[j].Index
+			}
+
+			return scopes[i].Scope.Coin < scopes[j].Scope.Coin
+		}
+
+		return scopes[i].Scope.Purpose < scopes[j].Scope.Purpose
+	})
+
+	fp := wallet.MasterFingerprint(initMsg.WatchOnlyMasterFingerprint)
+	params := make([]wallet.ImportAccountParams, 0, len(scopes))
+	for _, scopedIdx := range scopes {
+		xpub := initMsg.WatchOnlyAccounts[scopedIdx]
+		if xpub.ChildIndex() < hdkeychain.HardenedKeyStart {
+			return nil, fmt.Errorf("watch-only xpub for %v/%d' "+
+				"must be hardened", scopedIdx.Scope,
+				scopedIdx.Index)
+		}
+		derivedAcct := xpub.ChildIndex() - hdkeychain.HardenedKeyStart
+		if derivedAcct != scopedIdx.Index {
+			return nil, fmt.Errorf("watch-only xpub child index "+
+				"%d does not match declared account %d",
+				derivedAcct, scopedIdx.Index)
+		}
+
+		addrSchema := waddrmgr.ScopeAddrMap[waddrmgr.KeyScopeBIP0084]
+		switch scopedIdx.Scope.Purpose {
+		case waddrmgr.KeyScopeBIP0049Plus.Purpose,
+			waddrmgr.KeyScopeBIP0086.Purpose:
+
+			addrSchema = waddrmgr.ScopeAddrMap[scopedIdx.Scope]
+		}
+
+		name := keychain.WatchOnlyAccountName(
+			scopedIdx.Scope, scopedIdx.Index,
+		)
+
+		scopeCopy := scopedIdx.Scope
+		schemaCopy := addrSchema
+		fpCopy := fp
+		params = append(params, wallet.ImportAccountParams{
+			Scope:                &scopeCopy,
+			AddrSchema:           &schemaCopy,
+			XPub:                 xpub,
+			MasterKeyFingerprint: &fpCopy,
+			Name:                 name,
+			NoChainSync: scopeCopy.Purpose ==
+				keychain.BIP0043Purpose,
+		})
+	}
+
+	return params, nil
+}
+
+// CreateInitializedWallet creates and unlocks a new wallet from an InitWallet
+// RPC message.
+func (u *UnlockerService) CreateInitializedWallet(ctx context.Context,
+	initMsg *WalletInitMsg, remoteSignerEnabled bool) (*wallet.Manager,
+	*wallet.Wallet, time.Time, error) {
+
+	u.mtx.Lock()
+	defer u.mtx.Unlock()
+
+	password := initMsg.Passphrase
+	recWin := initMsg.RecoveryWindow
+
+	cfg, err := u.resolveManagerConfig(recWin, password)
+	if err != nil {
+		return nil, nil, time.Time{}, err
+	}
+
+	mgr, err := wallet.NewManager(ctx, cfg)
+	if err != nil {
+		return nil, nil, time.Time{}, err
+	}
+	if _, err := mgr.Start(ctx); err != nil {
+		return nil, nil, time.Time{}, err
+	}
+
+	var (
+		birthday     time.Time
+		createParams = wallet.CreateWalletParams{
+			Name:              btcwallet.DefaultWalletName,
+			RecoveryWindow:    &recWin,
+			PubPassphrase:     password,
+			PrivatePassphrase: password,
+		}
+	)
+
+	switch {
+	case initMsg.WalletSeed != nil:
+		birthday = initMsg.WalletSeed.BirthdayTime()
+		createParams.Mode = wallet.ModeImportSeed
+		createParams.Seed = initMsg.WalletSeed.Entropy[:]
+		createParams.Birthday = birthday
+
+	case initMsg.WalletExtendedKey != nil:
+		birthday = initMsg.ExtendedKeyBirthday
+		createParams.Mode = wallet.ModeImportExtKey
+		createParams.RootKey = initMsg.WalletExtendedKey
+		createParams.Birthday = birthday
+
+	case initMsg.WatchOnlyAccounts != nil:
+		if !remoteSignerEnabled {
+			_ = mgr.Stop()
+
+			return nil, nil, time.Time{}, fmt.Errorf(
+				"cannot initialize watch only wallet with " +
+					"remote signer config disabled",
+			)
+		}
+
+		initialAccounts, err := buildWatchOnlyInitialAccounts(initMsg)
+		if err != nil {
+			_ = mgr.Stop()
+			return nil, nil, time.Time{}, err
+		}
+
+		birthday = initMsg.WatchOnlyBirthday
+		createParams.Mode = wallet.ModeShell
+		createParams.WatchOnly = true
+		createParams.InitialAccounts = initialAccounts
+		createParams.Birthday = birthday
+
+	default:
+		_ = mgr.Stop()
+		return nil, nil, time.Time{}, fmt.Errorf("cannot create " +
+			"wallet, neither seed nor extended key was given")
+	}
+
+	newWallet, err := mgr.Create(createParams)
+	if err != nil {
+		_ = mgr.Stop()
+		return nil, nil, time.Time{}, err
+	}
+
+	if !newWallet.IsWatchOnly() {
+		err = newWallet.Unlock(ctx, wallet.UnlockRequest{
+			Passphrase: password,
+			Timeout:    -1,
+		})
+		if err != nil {
+			_ = mgr.Stop()
+			return nil, nil, time.Time{}, err
+		}
+	}
+
+	return mgr, newWallet, birthday, nil
 }
