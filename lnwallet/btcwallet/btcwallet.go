@@ -331,6 +331,19 @@ func (b *BtcWallet) InternalWallet() ManagedWallet {
 	return b.wallet
 }
 
+// ensureChainAccount creates a missing purpose-1017 account on demand under
+// accountMtx when a spendable wallet encounters an uninitialized custom family.
+func (b *BtcWallet) ensureChainAccount(ctx context.Context,
+	account uint32) error {
+
+	b.accountMtx.Lock()
+	defer b.accountMtx.Unlock()
+
+	return keychain.EnsureLightningAccount(
+		ctx, b.wallet, b.chainKeyScope, account,
+	)
+}
+
 // Start initializes the underlying rpc connection, the wallet itself, and
 // begins syncing to the current available blockchain state.
 //

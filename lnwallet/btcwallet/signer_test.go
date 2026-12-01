@@ -20,6 +20,7 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lntest/unittest"
@@ -76,10 +77,11 @@ var (
 	)
 
 	testCases = []struct {
-		name string
-		path []uint32
-		err  string
-		wif  string
+		name      string
+		path      []uint32
+		err       string
+		targetErr error
+		wif       string
 	}{{
 		name: "m/84'/0'/0'/0/0",
 		path: []uint32{
@@ -154,13 +156,13 @@ var (
 		path: []uint32{
 			hardenedKey(84), hardenedKey(0), hardenedKey(1), 0, 0,
 		},
-		err: "account 1 not found",
+		targetErr: base.ErrAccountNotInStore,
 	}, {
 		name: "m/49'/0'/1'/0/0",
 		path: []uint32{
 			hardenedKey(49), hardenedKey(0), hardenedKey(1), 0, 0,
 		},
-		err: "account 1 not found",
+		targetErr: base.ErrAccountNotInStore,
 	}, {
 		name: "non-hardened purpose m/84/0/0/0/0",
 		path: []uint32{84, 0, 0, 0, 0},
@@ -175,34 +177,45 @@ var (
 // TestBip32KeyDerivation makes sure that private keys can be derived from a
 // BIP32 key path correctly.
 func TestBip32KeyDerivation(t *testing.T) {
+	// Initialize a regtest SQLite wallet from seedBytes and verify its
+	// first BIP-0084 address matches firstAddress before exercising
+	// positive and negative BIP-0032 path cases.
 	netParams := &chaincfg.RegressionNetParams
 	w, _ := newTestWallet(t, netParams, seedBytes)
 
-	// This is just a sanity check that the wallet was initialized
-	// correctly. We make sure the first derived address is the expected
-	// one.
 	firstDerivedAddr, err := w.NewAddress(
 		lnwallet.WitnessPubKey, false, lnwallet.DefaultAccountName,
 	)
 	require.NoError(t, err)
 	require.Equal(t, firstAddress, firstDerivedAddr.String())
 
-	// Let's go through the test cases now that we know our wallet is ready.
 	for _, tc := range testCases {
-
 		t.Run(tc.name, func(t *testing.T) {
-			privKey, err := w.deriveKeyByBIP32Path(tc.path)
+			// Resolve the 5-element BIP-0032 path against the
+			// wallet's configured scopes and derive the private key
+			// via the managed wallet API.
+			privKey, err := derivePrivKeyByBIP32PathForTest(
+				w, tc.path,
+			)
 
-			if tc.err == "" {
+			// Verify unallocated accounts by sentinel error
+			// identity, malformed paths by validation message
+			// substring, and valid paths by exact compressed WIF
+			// bytes.
+			switch {
+			case tc.targetErr != nil:
+				require.ErrorIs(t, err, tc.targetErr)
+
+			case tc.err != "":
+				require.ErrorContains(t, err, tc.err)
+
+			default:
 				require.NoError(t, err)
 				wif, err := btcutil.NewWIF(
 					privKey, netParams, true,
 				)
 				require.NoError(t, err)
 				require.Equal(t, tc.wif, wif.String())
-			} else {
-				require.Error(t, err)
-				require.Contains(t, err.Error(), tc.err)
 			}
 		})
 	}
