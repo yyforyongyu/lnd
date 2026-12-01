@@ -493,35 +493,6 @@ func buildKeyTweak(basePub *btcec.PublicKey, singleTweak []byte,
 	)
 }
 
-func maybeTweakPrivKey(signDesc *input.SignDescriptor,
-	privKey *btcec.PrivateKey) (*btcec.PrivateKey, error) {
-
-	var retPriv *btcec.PrivateKey
-
-	switch {
-	// If both tweak parameters are set, apply the double tweak first
-	// (revocation), then the single tweak (HTLC index).
-	case signDesc.DoubleTweak != nil && signDesc.SingleTweak != nil:
-		retPriv = input.DeriveRevocationPrivKey(
-			privKey, signDesc.DoubleTweak,
-		)
-		retPriv = input.TweakPrivKey(retPriv, signDesc.SingleTweak)
-
-	case signDesc.SingleTweak != nil:
-		retPriv = input.TweakPrivKey(privKey, signDesc.SingleTweak)
-
-	case signDesc.DoubleTweak != nil:
-		retPriv = input.DeriveRevocationPrivKey(
-			privKey, signDesc.DoubleTweak,
-		)
-
-	default:
-		retPriv = privKey
-	}
-
-	return retPriv, nil
-}
-
 // SignOutputRaw generates a signature for the passed transaction according to
 // the data within the passed SignDescriptor.
 //
@@ -531,79 +502,6 @@ func (b *BtcWallet) SignOutputRaw(tx *wire.MsgTx,
 
 	ctx := context.Background()
 	witnessScript := signDesc.WitnessScript
-
-	if txscript.IsPayToTaproot(signDesc.Output.PkScript) {
-		// First attempt to fetch the private key which corresponds to the
-		// specified public key.
-		privKey, err := b.fetchPrivKey(&signDesc.KeyDesc)
-		if err != nil {
-			return nil, err
-		}
-
-		// If a tweak (single or double) is specified, then we'll need to use
-		// this tweak to derive the final private key to be used for signing
-		// this output.
-		privKey, err = maybeTweakPrivKey(signDesc, privKey)
-		if err != nil {
-			return nil, err
-		}
-
-		sigHashes := txscript.NewTxSigHashes(
-			tx, signDesc.PrevOutputFetcher,
-		)
-
-		// Are we spending a script path or the key path? The API is
-		// slightly different, so we need to account for that to get the
-		// raw signature.
-		var rawSig []byte
-		switch signDesc.SignMethod {
-		case input.TaprootKeySpendBIP0086SignMethod,
-			input.TaprootKeySpendSignMethod:
-
-			// This function tweaks the private key using the tap
-			// root key supplied as the tweak.
-			rawSig, err = txscript.RawTxInTaprootSignature(
-				tx, sigHashes, signDesc.InputIndex,
-				signDesc.Output.Value, signDesc.Output.PkScript,
-				signDesc.TapTweak, signDesc.HashType,
-				privKey,
-			)
-			if err != nil {
-				return nil, err
-			}
-
-		case input.TaprootScriptSpendSignMethod:
-			leaf := txscript.TapLeaf{
-				LeafVersion: txscript.BaseLeafVersion,
-				Script:      witnessScript,
-			}
-			rawSig, err = txscript.RawTxInTapscriptSignature(
-				tx, sigHashes, signDesc.InputIndex,
-				signDesc.Output.Value, signDesc.Output.PkScript,
-				leaf, signDesc.HashType, privKey,
-			)
-			if err != nil {
-				return nil, err
-			}
-
-		default:
-			return nil, fmt.Errorf("unknown sign method: %v",
-				signDesc.SignMethod)
-		}
-
-		// The signature returned above might have a sighash flag
-		// attached if a non-default type was used. We'll slice this
-		// off if it exists to ensure we can properly parse the raw
-		// signature.
-		sig, err := schnorr.ParseSignature(
-			rawSig[:schnorr.SignatureSize],
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		return sig, nil
-	}
 
 	path, basePub, err := b.resolveSigningKey(
 		ctx, &signDesc.KeyDesc, signDesc.DoubleTweak != nil,
@@ -617,6 +515,62 @@ func (b *BtcWallet) SignOutputRaw(tx *wire.MsgTx,
 	)
 	if err != nil {
 		return nil, err
+	}
+
+	if txscript.IsPayToTaproot(signDesc.Output.PkScript) {
+		sigHashes := signDesc.SigHashes
+		if sigHashes == nil && signDesc.PrevOutputFetcher != nil {
+			sigHashes = txscript.NewTxSigHashes(
+				tx, signDesc.PrevOutputFetcher,
+			)
+		}
+
+		var details base.TaprootSpendDetails
+		switch signDesc.SignMethod {
+		case input.TaprootKeySpendBIP0086SignMethod:
+			details = base.TaprootSpendDetails{
+				SpendPath: base.KeyPathSpend,
+			}
+
+		case input.TaprootKeySpendSignMethod:
+			details = base.TaprootSpendDetails{
+				SpendPath: base.KeyPathSpend,
+				Tweak:     signDesc.TapTweak,
+			}
+
+		case input.TaprootScriptSpendSignMethod:
+			details = base.TaprootSpendDetails{
+				SpendPath:     base.ScriptPathSpend,
+				WitnessScript: witnessScript,
+			}
+
+		default:
+			return nil, fmt.Errorf("unknown sign method: %v",
+				signDesc.SignMethod)
+		}
+
+		rawSig, err := b.computeRawSig(ctx, &base.RawSigParams{
+			Tx:         tx,
+			InputIndex: signDesc.InputIndex,
+			Output:     signDesc.Output,
+			SigHashes:  sigHashes,
+			HashType:   signDesc.HashType,
+			Path:       path,
+			Tweak:      tweak,
+			Details:    details,
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		sig, err := schnorr.ParseSignature(
+			rawSig[:schnorr.SignatureSize],
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		return sig, nil
 	}
 
 	rawSig, err := b.computeRawSig(ctx, &base.RawSigParams{
