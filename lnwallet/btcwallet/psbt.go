@@ -680,6 +680,72 @@ func EstimateInputWeight(in *psbt.PInput, w *input.TxWeightEstimator) error {
 	return nil
 }
 
+// populateMissingInputDerivations attaches wallet-owned BIP-0032 derivation and
+// script metadata to any unfinalized PSBT input that omits origin records, such
+// as PSBTs funded from children of imported watch-only account xpubs with
+// recoverable HD origins.
+func (b *BtcWallet) populateMissingInputDerivations(packet *psbt.Packet) {
+	prevOutFetcher, err := wallet.PsbtPrevOutputFetcher(packet)
+	if err != nil {
+		return
+	}
+
+	for idx := range packet.Inputs {
+		in := &packet.Inputs[idx]
+		if len(in.FinalScriptSig) > 0 ||
+			len(in.FinalScriptWitness) > 0 {
+
+			continue
+		}
+		if len(in.Bip32Derivation) > 0 ||
+			len(in.TaprootBip32Derivation) > 0 {
+
+			continue
+		}
+
+		spentOut := prevOutFetcher.FetchPrevOutput(
+			packet.UnsignedTx.TxIn[idx].PreviousOutPoint,
+		)
+		if spentOut == nil {
+			continue
+		}
+
+		scriptInfo, err := b.ScriptForOutput(spentOut)
+		if err != nil || scriptInfo.Derivation == nil ||
+			scriptInfo.PubKey == nil {
+
+			continue
+		}
+
+		bip32Deriv, trDeriv, _, err := Bip32DerivationFromAddress(
+			&scriptInfo.AddressInfo,
+		)
+		if err != nil {
+			continue
+		}
+
+		if txscript.IsPayToTaproot(spentOut.PkScript) {
+			trDerivations := []*psbt.TaprootBip32Derivation{trDeriv}
+			in.TaprootBip32Derivation = trDerivations
+			if len(in.TaprootInternalKey) == 0 {
+				in.TaprootInternalKey = trDeriv.XOnlyPubKey
+			}
+
+			continue
+		}
+
+		in.Bip32Derivation = []*psbt.Bip32Derivation{bip32Deriv}
+		if in.SighashType == txscript.SigHashDefault {
+			in.SighashType = txscript.SigHashAll
+		}
+		if len(in.RedeemScript) == 0 &&
+			len(scriptInfo.RedeemScript) > 0 {
+
+			in.RedeemScript = scriptInfo.RedeemScript
+		}
+	}
+}
+
 // FinalizePsbt expects a partial transaction with all inputs and outputs fully
 // declared and tries to sign all inputs that belong to the specified account.
 // Lnd must be the last signer of the transaction. That means, if there are any
@@ -693,33 +759,49 @@ func EstimateInputWeight(in *psbt.PInput, w *input.TxWeightEstimator) error {
 //
 // This is a part of the WalletController interface.
 func (b *BtcWallet) FinalizePsbt(packet *psbt.Packet, accountName string) error {
-	var (
-		keyScope   *waddrmgr.KeyScope
-		accountNum uint32
-	)
+	ctx := context.Background()
+
+	// A watch-only account may finalize supplied signatures, but it
+	// cannot request that the wallet add any of its own.
+	watchOnly := accountName == waddrmgr.ImportedAddrAccountName
 	switch accountName {
-	// If the default/imported account name was specified, we'll provide a
-	// nil key scope to FundPsbt, allowing it to sign inputs from both key
-	// scopes (NP2WKH, P2WKH).
-	case lnwallet.DefaultAccountName:
-		accountNum = defaultAccount
-
-	case waddrmgr.ImportedAddrAccountName:
-		accountNum = importedAccount
-
-	// Otherwise, map the account name to its key scope and internal account
-	// number to determine if the inputs belonging to this account should be
-	// signed.
+	case lnwallet.DefaultAccountName, waddrmgr.ImportedAddrAccountName:
 	default:
-		scope, account, err := b.lookupFirstCustomAccount(accountName)
+		account, err := b.lookupCustomAccountInfo(ctx, accountName)
 		if err != nil {
 			return err
 		}
-		keyScope = &scope
-		accountNum = account
+		watchOnly = account.IsWatchOnly
 	}
 
-	return b.wallet.FinalizePsbtDeprecated(keyScope, accountNum, packet)
+	if err := psbt.InputsReadyToSign(packet); err != nil {
+		return b.wallet.FinalizePsbt(ctx, packet)
+	}
+
+	// Clone the packet before enriching missing derivations so caller state
+	// remains untouched if finalization fails.
+	workingPacket, err := clonePsbtPacket(packet)
+	if err != nil {
+		return err
+	}
+
+	if watchOnly {
+		// Finalize before delegation so btcwallet checks the complete
+		// scripts without signing any input.
+		if err := psbt.MaybeFinalizeAll(workingPacket); err != nil {
+			return err
+		}
+	} else {
+		b.populateMissingInputDerivations(workingPacket)
+	}
+
+	if err := b.wallet.FinalizePsbt(ctx, workingPacket); err != nil {
+		return err
+	}
+
+	*packet = *workingPacket
+
+	return nil
 }
 
 // DecorateInputs fetches the UTXO information of all inputs it can identify and
@@ -758,39 +840,6 @@ func (b *BtcWallet) lookupCustomAccountInfo(ctx context.Context,
 	return wallet.AccountInfo{}, newAccountNotFoundError(name)
 }
 
-// lookupFirstCustomAccount returns the first custom account found. In theory,
-// there should be only one custom account for the given name. However, due to a
-// lack of check, users could have created custom accounts with various key
-// scopes. This behaviour has been fixed but, we still need to handle this
-// specific case to avoid non-deterministic behaviour implied by LookupAccount.
-func (b *BtcWallet) lookupFirstCustomAccount(
-	name string) (waddrmgr.KeyScope, uint32, error) {
-
-	var (
-		account  *waddrmgr.AccountProperties
-		keyScope waddrmgr.KeyScope
-	)
-	for _, scope := range waddrmgr.DefaultKeyScopes {
-		var err error
-		account, err = b.wallet.AccountPropertiesByName(scope, name)
-		if waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound) {
-			continue
-		}
-		if err != nil {
-			return keyScope, 0, err
-		}
-
-		keyScope = scope
-
-		break
-	}
-	if account == nil {
-		return waddrmgr.KeyScope{}, 0, newAccountNotFoundError(name)
-	}
-
-	return keyScope, account.AccountNumber, nil
-}
-
 // Bip32DerivationFromKeyDesc returns the default and Taproot BIP-0032 key
 // derivation information from the given key descriptor information.
 func Bip32DerivationFromKeyDesc(keyDesc keychain.KeyDescriptor,
@@ -823,7 +872,7 @@ func Bip32DerivationFromKeyDesc(keyDesc keychain.KeyDescriptor,
 }
 
 // Bip32DerivationFromAddress returns the default and Taproot BIP-0032 key
-// derivation information from the given managed address.
+// derivation information from the given wallet address metadata.
 func Bip32DerivationFromAddress(
 	addr *wallet.AddressInfo) (*psbt.Bip32Derivation,
 	*psbt.TaprootBip32Derivation, string, error) {
