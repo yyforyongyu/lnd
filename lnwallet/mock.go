@@ -111,7 +111,7 @@ func (w *mockWalletController) IsOurAddress(address.Address) bool {
 
 // AddressInfo currently returns a dummy value.
 func (w *mockWalletController) AddressInfo(
-	address.Address) (waddrmgr.ManagedAddress, error) {
+	address.Address) (*base.AddressInfo, error) {
 
 	return nil, nil
 }
