@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
+	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/lightningnetwork/lnd/aezeed"
 	"github.com/lightningnetwork/lnd/chanbackup"
 	"github.com/lightningnetwork/lnd/keychain"
@@ -209,6 +211,16 @@ type UnlockerService struct {
 
 	// LoaderOpts holds the functional options for the wallet loader.
 	loaderOpts []btcwallet.LoaderOption
+
+	// mgrCfg holds the resolved wallet.ManagerConfig injected by startup or
+	// tests.
+	mgrCfg *wallet.ManagerConfig
+
+	// openExistingKVDB probes the selected legacy wallet database.
+	openExistingKVDB func(context.Context) (walletdb.DB, error)
+
+	// mtx guards wallet configuration across RPC calls.
+	mtx sync.Mutex
 
 	// macaroonDB is an instance of a database backend that stores all
 	// macaroon root keys. This will be nil on initialization and must be
@@ -923,4 +935,93 @@ func ValidatePassword(password []byte) error {
 	}
 
 	return nil
+}
+
+// SetManagerConfig sets the managed wallet config and optional probe.
+func (u *UnlockerService) SetManagerConfig(mgrCfg wallet.ManagerConfig,
+	openExisting func(context.Context) (walletdb.DB, error)) {
+
+	u.mtx.Lock()
+	defer u.mtx.Unlock()
+
+	u.mgrCfg = &mgrCfg
+	if openExisting == nil {
+		openExisting = mgrCfg.OpenKVDB
+	}
+	u.openExistingKVDB = openExisting
+}
+
+// resolveManagerConfig returns a copy of the injected wallet.ManagerConfig
+// populated with the active chain parameters, optional recovery window, and
+// legacy KVDB public passphrase.
+func (u *UnlockerService) resolveManagerConfig(recoveryWindow uint32,
+	pubPass []byte) (wallet.ManagerConfig, error) {
+
+	if u.mgrCfg == nil {
+		return wallet.ManagerConfig{}, errors.New(
+			"wallet manager config is not configured",
+		)
+	}
+
+	cfg := *u.mgrCfg
+	if cfg.ChainParams.Name == "" && u.netParams != nil {
+		cfg.ChainParams = *u.netParams
+	}
+	if recoveryWindow > 0 {
+		cfg.RecoveryWindow = recoveryWindow
+	}
+	if cfg.Backend == wallet.DBBackendKVDB && len(pubPass) > 0 {
+		cfg.KVDBPubPassphrase = pubPass
+	}
+
+	return cfg, nil
+}
+
+// CreateDefaultWallet creates and unlocks a fresh random-seed wallet using the
+// configured storage backend and distinct public/private passphrases. This is
+// used when starting with --noseedbackup on an uninitialized database.
+func (u *UnlockerService) CreateDefaultWallet(ctx context.Context, publicPw,
+	privatePw []byte, birthday time.Time) (*wallet.Manager, *wallet.Wallet,
+	error) {
+
+	u.mtx.Lock()
+	defer u.mtx.Unlock()
+
+	cfg, err := u.resolveManagerConfig(0, publicPw)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	mgr, err := wallet.NewManager(ctx, cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := mgr.Start(ctx); err != nil {
+		return nil, nil, err
+	}
+
+	recWin := uint32(0)
+	w, err := mgr.Create(wallet.CreateWalletParams{
+		Name:              btcwallet.DefaultWalletName,
+		Mode:              wallet.ModeGenSeed,
+		RecoveryWindow:    &recWin,
+		Birthday:          birthday,
+		PubPassphrase:     publicPw,
+		PrivatePassphrase: privatePw,
+	})
+	if err != nil {
+		_ = mgr.Stop()
+		return nil, nil, err
+	}
+
+	err = w.Unlock(ctx, wallet.UnlockRequest{
+		Passphrase: privatePw,
+		Timeout:    -1,
+	})
+	if err != nil {
+		_ = mgr.Stop()
+		return nil, nil, err
+	}
+
+	return mgr, w, nil
 }
