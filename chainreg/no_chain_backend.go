@@ -13,6 +13,7 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	graphdb "github.com/lightningnetwork/lnd/graph/db"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
@@ -269,6 +270,78 @@ func (n *NoChainSource) Notifications() <-chan interface{} {
 	defer n.mu.Unlock()
 
 	return n.notifChan
+}
+
+// noChainEventSub is an idle chain.EventSubscription implementation for
+// nochainbackend nodes whose delivery channels close once on Cancel.
+type noChainEventSub struct {
+	blockEvents chan chain.Event
+	mempoolTxns chan *wtxmgr.TxRecord
+	done        chan struct{}
+	once        sync.Once
+}
+
+// Compile-time check that noChainEventSub satisfies chain.EventSubscription.
+var _ chain.EventSubscription = (*noChainEventSub)(nil)
+
+// BlockEvents returns the idle block-event channel.
+func (s *noChainEventSub) BlockEvents() <-chan chain.Event {
+	return s.blockEvents
+}
+
+// MempoolTxns returns the idle mempool-tx channel.
+func (s *noChainEventSub) MempoolTxns() <-chan *wtxmgr.TxRecord {
+	return s.mempoolTxns
+}
+
+// Done returns a channel that closes when Cancel retires the subscription.
+func (s *noChainEventSub) Done() <-chan struct{} {
+	return s.done
+}
+
+// Err returns context.Canceled after Cancel closes the subscription.
+func (s *noChainEventSub) Err() error {
+	select {
+	case <-s.done:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+// Cancel closes the idle subscription channels at most once.
+func (s *noChainEventSub) Cancel() {
+	s.once.Do(func() {
+		close(s.blockEvents)
+		close(s.mempoolTxns)
+		close(s.done)
+	})
+}
+
+// WatchAddrs accepts live address watch registrations as a no-op.
+func (s *noChainEventSub) WatchAddrs(context.Context,
+	[]address.Address) error {
+
+	return nil
+}
+
+// WatchOutputs accepts live outpoint watch registrations as a no-op.
+func (s *noChainEventSub) WatchOutputs(context.Context,
+	[]*wire.OutPoint) error {
+
+	return nil
+}
+
+// SubscribeChainEvents returns an idle subscription whose channels never emit
+// live chain events because nochainbackend stays at its static tip.
+func (n *NoChainSource) SubscribeChainEvents(
+	_ context.Context) chain.EventSubscription {
+
+	return &noChainEventSub{
+		blockEvents: make(chan chain.Event),
+		mempoolTxns: make(chan *wtxmgr.TxRecord),
+		done:        make(chan struct{}),
+	}
 }
 
 func (n *NoChainSource) BackEnd() string {
