@@ -273,6 +273,56 @@ func (b *BtcWallet) fetchPrivKey(
 //
 //	a) double tweak
 //	b) single tweak
+//
+// buildKeyTweak constructs a wallet.KeyTweak applying the revocation double
+// tweak first and the additive single tweak second using only public key
+// metadata and tweak scalars so the base private key remains inside keyVault.
+func buildKeyTweak(basePub *btcec.PublicKey, singleTweak []byte,
+	doubleTweak *btcec.PrivateKey) (base.KeyTweak, error) {
+
+	if singleTweak == nil && doubleTweak == nil {
+		return base.KeyTweak{}, nil
+	}
+
+	var singleScalar btcec.ModNScalar
+	if singleTweak != nil {
+		singleScalar.SetByteSlice(singleTweak)
+	}
+
+	if doubleTweak == nil {
+		return base.NewAddTweak(singleScalar.Bytes())
+	}
+
+	// Lightning revocation private keys follow BOLT 3's two-party blinding
+	// equation (input.DeriveRevocationPrivKey):
+	//   revocationPriv = basePriv * H(basePub || revokePub) +
+	//                    revokePriv * H(revokePub || basePub)
+	// Because keyVault holds basePriv internally and evaluates
+	// mul*basePriv + add, set mul = H(basePub || revokePub) so it scales
+	// the vault-held base key, and set add = revokePriv * H(revokePub ||
+	// basePub) (+ singleTweak when present) as the additive scalar.
+	revokeTweakBytes := input.SingleTweakBytes(
+		basePub, doubleTweak.PubKey(),
+	)
+	var revokeMulScalar btcec.ModNScalar
+	revokeMulScalar.SetByteSlice(revokeTweakBytes)
+
+	commitTweakBytes := input.SingleTweakBytes(
+		doubleTweak.PubKey(), basePub,
+	)
+	var commitAddScalar btcec.ModNScalar
+	commitAddScalar.SetByteSlice(commitTweakBytes)
+	commitAddScalar.Mul(&doubleTweak.Key)
+
+	if singleTweak != nil {
+		commitAddScalar.Add(&singleScalar)
+	}
+
+	return base.NewMulAddTweak(
+		revokeMulScalar.Bytes(), commitAddScalar.Bytes(),
+	)
+}
+
 func maybeTweakPrivKey(signDesc *input.SignDescriptor,
 	privKey *btcec.PrivateKey) (*btcec.PrivateKey, error) {
 
@@ -410,25 +460,128 @@ func (b *BtcWallet) SignOutputRaw(tx *wire.MsgTx,
 func (b *BtcWallet) ComputeInputScript(tx *wire.MsgTx,
 	signDesc *input.SignDescriptor) (*input.Script, error) {
 
-	// If a tweak (single or double) is specified, then we'll need to use
-	// this tweak to derive the final private key to be used for signing
-	// this output.
-	privKeyTweaker := func(k *btcec.PrivateKey) (*btcec.PrivateKey, error) {
-		return maybeTweakPrivKey(signDesc, k)
+	ctx := context.Background()
+
+	// Untweaked single-key spends can use ComputeUnlockingScript directly.
+	if signDesc.SingleTweak == nil && signDesc.DoubleTweak == nil {
+		script, err := b.wallet.ComputeUnlockingScript(
+			ctx, &base.UnlockingScriptParams{
+				Tx:         tx,
+				InputIndex: signDesc.InputIndex,
+				Output:     signDesc.Output,
+				SigHashes:  signDesc.SigHashes,
+				HashType:   signDesc.HashType,
+			},
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		return &input.Script{
+			Witness:   script.Witness,
+			SigScript: script.SigScript,
+		}, nil
 	}
 
-	// Let the wallet compute the input script now.
-	witness, sigScript, err := b.wallet.ComputeInputScript(
-		tx, signDesc.Output, signDesc.InputIndex, signDesc.SigHashes,
-		signDesc.HashType, privKeyTweaker,
+	// When a tweak is specified, resolve the owned output metadata and sign
+	// through ComputeRawSig with KeyTweak so private keys stay in keyVault.
+	scriptInfo, err := b.ScriptForOutput(signDesc.Output)
+	if err != nil {
+		return nil, err
+	}
+	if scriptInfo.Derivation == nil || scriptInfo.PubKey == nil {
+		return nil, errors.New("tweaked input script requires " +
+			"derived pubkey address")
+	}
+
+	path := base.BIP32Path{
+		KeyScope: scriptInfo.Derivation.KeyScope,
+		DerivationPath: waddrmgr.DerivationPath{
+			InternalAccount: scriptInfo.Derivation.Account,
+			Account:         scriptInfo.Derivation.Account,
+			Branch:          scriptInfo.Derivation.Branch,
+			Index:           scriptInfo.Derivation.Index,
+		},
+	}
+
+	tweak, err := buildKeyTweak(
+		scriptInfo.PubKey, signDesc.SingleTweak, signDesc.DoubleTweak,
 	)
 	if err != nil {
 		return nil, err
 	}
+	tweakedPub, err := tweak.PubKey(scriptInfo.PubKey)
+	if err != nil {
+		return nil, err
+	}
+
+	sigHashes := signDesc.SigHashes
+	if sigHashes == nil {
+		sigHashes = txscript.NewTxSigHashes(
+			tx, txscript.NewCannedPrevOutputFetcher(
+				signDesc.Output.PkScript, signDesc.Output.Value,
+			),
+		)
+	}
+
+	if txscript.IsPayToTaproot(signDesc.Output.PkScript) {
+		rawSig, err := b.wallet.ComputeRawSig(ctx, &base.RawSigParams{
+			Tx:         tx,
+			InputIndex: signDesc.InputIndex,
+			Output:     signDesc.Output,
+			SigHashes:  sigHashes,
+			HashType:   signDesc.HashType,
+			Path:       path,
+			Tweak:      tweak,
+			Details: base.TaprootSpendDetails{
+				SpendPath: base.KeyPathSpend,
+			},
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		return &input.Script{
+			Witness: wire.TxWitness{rawSig},
+		}, nil
+	}
+
+	p2pkhAddr, err := address.NewAddressPubKeyHash(
+		address.Hash160(tweakedPub.SerializeCompressed()), b.netParams,
+	)
+	if err != nil {
+		return nil, err
+	}
+	subScript, err := txscript.PayToAddrScript(p2pkhAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	rawSig, err := b.wallet.ComputeRawSig(ctx, &base.RawSigParams{
+		Tx:         tx,
+		InputIndex: signDesc.InputIndex,
+		Output:     signDesc.Output,
+		SigHashes:  sigHashes,
+		HashType:   signDesc.HashType,
+		Path:       path,
+		Tweak:      tweak,
+		Details: base.SegwitV0SpendDetails{
+			WitnessScript: subScript,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	sigWithHashType := make([]byte, len(rawSig)+1)
+	copy(sigWithHashType, rawSig)
+	sigWithHashType[len(rawSig)] = byte(signDesc.HashType)
 
 	return &input.Script{
-		Witness:   witness,
-		SigScript: sigScript,
+		Witness: wire.TxWitness{
+			sigWithHashType, tweakedPub.SerializeCompressed(),
+		},
+		SigScript: scriptInfo.SigScript,
 	}, nil
 }
 
