@@ -394,6 +394,47 @@ func (d *DefaultWalletImpl) BuildWalletConfig(ctx context.Context,
 	// this information.
 	walletInitParams.Birthday = time.Now()
 
+	// Partial chain control uses configuration before wallet startup.
+	// The same unlock parameter pointer receives the later wallet data.
+	chainControlCfg := &chainreg.Config{
+		Bitcoin:                     d.cfg.Bitcoin,
+		HeightHintCacheQueryDisable: d.cfg.HeightHintCacheQueryDisable,
+		NeutrinoMode:                d.cfg.NeutrinoMode,
+		BitcoindMode:                d.cfg.BitcoindMode,
+		BtcdMode:                    d.cfg.BtcdMode,
+		HeightHintDB:                dbs.HeightHintDB,
+		ChanStateDB:                 dbs.ChanStateDB.ChannelStateDB(),
+		NeutrinoCS:                  neutrinoCS,
+		AuxLeafStore:                aux.AuxLeafStore,
+		AuxSigner:                   aux.AuxSigner,
+		ActiveNetParams:             d.cfg.ActiveNetParams,
+		FeeURL:                      d.cfg.FeeURL,
+		Fee: &lncfg.Fee{
+			URL:              d.cfg.Fee.URL,
+			MinUpdateTimeout: d.cfg.Fee.MinUpdateTimeout,
+			MaxUpdateTimeout: d.cfg.Fee.MaxUpdateTimeout,
+		},
+		Dialer: func(addr string) (net.Conn, error) {
+			return d.cfg.net.Dial(
+				"tcp", addr, d.cfg.ConnectionTimeout,
+			)
+		},
+		BlockCache:         blockCache,
+		WalletUnlockParams: &walletInitParams,
+	}
+
+	partialChainControl, pccCleanup, err := chainreg.NewPartialChainControl(
+		chainControlCfg,
+	)
+	cleanUpTasks = append(cleanUpTasks, pccCleanup)
+	if err != nil {
+		err := fmt.Errorf("unable to create partial chain control: %w",
+			err)
+		d.logger.Error(err)
+
+		return nil, nil, nil, err
+	}
+
 	d.pwService.SetLoaderOpts([]btcwallet.LoaderOption{dbs.WalletDB})
 	d.pwService.SetMacaroonDB(dbs.MacaroonDB)
 	walletExists, err := d.pwService.WalletExists()
@@ -634,54 +675,6 @@ func (d *DefaultWalletImpl) BuildWalletConfig(ctx context.Context,
 		if lis.MacChan != nil {
 			close(lis.MacChan)
 		}
-	}
-
-	// With the information parsed from the configuration, create valid
-	// instances of the pertinent interfaces required to operate the
-	// Lightning Network Daemon.
-	//
-	// When we create the chain control, we need storage for the height
-	// hints and also the wallet itself, for these two we want them to be
-	// replicated, so we'll pass in the remote channel DB instance.
-	chainControlCfg := &chainreg.Config{
-		Bitcoin:                     d.cfg.Bitcoin,
-		HeightHintCacheQueryDisable: d.cfg.HeightHintCacheQueryDisable,
-		NeutrinoMode:                d.cfg.NeutrinoMode,
-		BitcoindMode:                d.cfg.BitcoindMode,
-		BtcdMode:                    d.cfg.BtcdMode,
-		HeightHintDB:                dbs.HeightHintDB,
-		ChanStateDB:                 dbs.ChanStateDB.ChannelStateDB(),
-		NeutrinoCS:                  neutrinoCS,
-		AuxLeafStore:                aux.AuxLeafStore,
-		AuxSigner:                   aux.AuxSigner,
-		ActiveNetParams:             d.cfg.ActiveNetParams,
-		FeeURL:                      d.cfg.FeeURL,
-		Fee: &lncfg.Fee{
-			URL:              d.cfg.Fee.URL,
-			MinUpdateTimeout: d.cfg.Fee.MinUpdateTimeout,
-			MaxUpdateTimeout: d.cfg.Fee.MaxUpdateTimeout,
-		},
-		Dialer: func(addr string) (net.Conn, error) {
-			return d.cfg.net.Dial(
-				"tcp", addr, d.cfg.ConnectionTimeout,
-			)
-		},
-		BlockCache:         blockCache,
-		WalletUnlockParams: &walletInitParams,
-	}
-
-	// Let's go ahead and create the partial chain control now that is only
-	// dependent on our configuration and doesn't require any wallet
-	// specific information.
-	partialChainControl, pccCleanup, err := chainreg.NewPartialChainControl(
-		chainControlCfg,
-	)
-	cleanUpTasks = append(cleanUpTasks, pccCleanup)
-	if err != nil {
-		err := fmt.Errorf("unable to create partial chain control: %w",
-			err)
-		d.logger.Error(err)
-		return nil, nil, nil, err
 	}
 
 	walletConfig := &btcwallet.Config{
