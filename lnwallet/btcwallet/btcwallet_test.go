@@ -32,25 +32,6 @@ type lockedOutpointWallet struct {
 	leaseCalled bool
 }
 
-// syncStateWallet is a minimal wallet backend for testing IsSynced.
-type syncStateWallet struct {
-	ManagedWallet
-
-	chainSynced bool
-	syncState   waddrmgr.BlockStamp
-}
-
-// ChainSynced reports whether the chain backend has completed its initial
-// synchronization.
-func (w *syncStateWallet) ChainSynced() bool {
-	return w.chainSynced
-}
-
-// SyncedTo returns the wallet's current processed block stamp.
-func (w *syncStateWallet) SyncedTo() waddrmgr.BlockStamp {
-	return w.syncState
-}
-
 // LockedOutpoint reports that the test output is already locked in memory.
 func (w *lockedOutpointWallet) LockedOutpoint(wire.OutPoint) bool {
 	return true
@@ -141,84 +122,103 @@ func TestLeaseOutputRejectsInMemoryLock(t *testing.T) {
 	require.False(t, backend.leaseCalled)
 }
 
-// TestIsSyncedBlockStamp ensures that IsSynced compares the complete wallet
-// block stamp with the chain source, not only its height.
-func TestIsSyncedBlockStamp(t *testing.T) {
+// TestIsSyncedWalletNotSyncedSuccess verifies that checkWalletSynced reports
+// unsynced wallets as false and returns the chain tip header timestamp for
+// catch-up progress reporting.
+func TestIsSyncedWalletNotSyncedSuccess(t *testing.T) {
 	t.Parallel()
 
+	// Arrange: Configure a lagging wallet snapshot and mock the chain tip
+	// lookup needed during catch-up.
 	bestHash := chainhash.Hash{1}
 	otherHash := chainhash.Hash{2}
+	now := time.Unix(1_700_000_000, 0)
+	tipTime := now.Add(time.Hour)
 
-	testCases := []struct {
-		name      string
-		syncState waddrmgr.BlockStamp
-		expSynced bool
-	}{
-		{
-			name: "wallet behind",
-			syncState: waddrmgr.BlockStamp{
-				Hash:   otherHash,
-				Height: 9,
-			},
-		},
-		{
-			name: "wallet ahead",
-			syncState: waddrmgr.BlockStamp{
-				Hash:   otherHash,
-				Height: 11,
-			},
-		},
-		{
-			name: "competing tip",
-			syncState: waddrmgr.BlockStamp{
-				Hash:   otherHash,
-				Height: 10,
-			},
-		},
-		{
-			name: "matching tip",
-			syncState: waddrmgr.BlockStamp{
-				Hash:      bestHash,
-				Height:    10,
-				Timestamp: time.Now(),
-			},
-			expSynced: true,
+	chainBackend := &lnmock.MockChain{}
+	chainBackend.On("GetBestBlock").Return(
+		&bestHash, int32(10), nil,
+	).Once()
+	chainBackend.On("GetBlockHeader", &bestHash).Return(
+		&wire.BlockHeader{Timestamp: tipTime}, nil,
+	).Once()
+
+	info := &wallet.SyncInfo{
+		Synced: false,
+		SyncedTo: waddrmgr.BlockStamp{
+			Hash:      otherHash,
+			Height:    9,
+			Timestamp: now,
 		},
 	}
 
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
+	// Act: Evaluate sync status from the controller's live snapshot
+	// while the wallet lags behind the chain tip.
+	synced, bestTs, err := checkWalletSynced(info, chainBackend)
+
+	// Assert: Verify false is returned with the chain tip timestamp.
+	require.NoError(t, err)
+	require.False(t, synced)
+	require.Equal(t, tipTime.Unix(), bestTs)
+	chainBackend.AssertExpectations(t)
+}
+
+// TestIsSyncedHeaderFreshnessSuccess ensures that checkWalletSynced checks the
+// 2-hour freshness window directly against SyncedTo.Hash without issuing a
+// duplicate GetBestBlock call when the controller already reports synced.
+func TestIsSyncedHeaderFreshnessSuccess(t *testing.T) {
+	t.Parallel()
+
+	bestHash := chainhash.Hash{1}
+	now := time.Now()
+
+	testCases := []struct {
+		name      string
+		hdrTime   time.Time
+		expSynced bool
+	}{
+		{
+			name:      "fresh header reports synced",
+			hdrTime:   now,
+			expSynced: true,
+		},
+		{
+			name:      "stale header reports unsynced",
+			hdrTime:   now.Add(-3 * time.Hour),
+			expSynced: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
+			// Arrange: Mock only GetBlockHeader on the synced tip
+			// hash to assert no duplicate GetBestBlock is called.
 			chainBackend := &lnmock.MockChain{}
-			chainBackend.On("GetBestBlock").Return(
-				&bestHash, int32(10), nil,
+			chainBackend.On("GetBlockHeader", &bestHash).Return(
+				&wire.BlockHeader{Timestamp: tc.hdrTime}, nil,
 			).Once()
-			if testCase.expSynced {
-				header := &wire.BlockHeader{
-					Timestamp: time.Now(),
-				}
-				chainBackend.On(
-					"GetBlockHeader", &bestHash,
-				).Return(
-					header, nil,
-				).Once()
-			}
 
-			walletBackend := &syncStateWallet{
-				chainSynced: true,
-				syncState:   testCase.syncState,
-			}
-			wallet := &BtcWallet{
-				wallet: walletBackend,
-				cfg: &Config{
-					ChainSource: chainBackend,
+			info := &wallet.SyncInfo{
+				Synced: true,
+				SyncedTo: waddrmgr.BlockStamp{
+					Hash:      bestHash,
+					Height:    10,
+					Timestamp: tc.hdrTime,
 				},
 			}
 
-			synced, _, err := wallet.IsSynced()
+			// Act: Evaluate sync status for the synced snapshot.
+			synced, bestTs, err := checkWalletSynced(
+				info, chainBackend,
+			)
+
+			// Assert: Verify freshness verdict and timestamp match
+			// expectations.
 			require.NoError(t, err)
-			require.Equal(t, testCase.expSynced, synced)
+			require.Equal(t, tc.expSynced, synced)
+			require.Equal(t, tc.hdrTime.Unix(), bestTs)
 			chainBackend.AssertExpectations(t)
 		})
 	}
