@@ -204,6 +204,94 @@ func (b *BtcWallet) locatorBIP32Path(
 	return keychain.LightningBIP32Path(b.chainKeyScope, keyLoc)
 }
 
+// newDerivePubKeyParams builds Wallet.DerivePubKey parameters for a numeric
+// BIP-0032 wallet path.
+func newDerivePubKeyParams(walletPath base.BIP32Path) base.DerivePubKeyParams {
+	derivPath := walletPath.DerivationPath
+
+	return base.DerivePubKeyParams{
+		Account: base.NewAccountSelectorByNumber(
+			walletPath.KeyScope,
+			base.AccountNumber(derivPath.Account),
+		),
+		Branch: derivPath.Branch,
+		Index:  derivPath.Index,
+	}
+}
+
+// findAccountByNumber returns the account snapshot in scope matching
+// accountNum, or base.ErrAccountNotFound when absent.
+func (b *BtcWallet) findAccountByNumber(ctx context.Context,
+	scope waddrmgr.KeyScope, accountNum uint32) (base.AccountInfo, error) {
+
+	accounts, err := b.wallet.ListAccountsByScope(ctx, scope)
+	if err != nil {
+		return base.AccountInfo{}, err
+	}
+
+	for i := range accounts {
+		num := accounts[i].AccountNumber
+		if num != nil && uint32(*num) == accountNum {
+			return accounts[i], nil
+		}
+	}
+
+	return base.AccountInfo{}, base.ErrAccountNotFound
+}
+
+// deriveSpendablePubKeyByBIP32Path derives the spendable public key for a
+// locator path, rejecting watch-only wallets and accounts and initializing a
+// missing purpose-1017 account on demand when absent.
+func (b *BtcWallet) deriveSpendablePubKeyByBIP32Path(ctx context.Context,
+	walletPath base.BIP32Path) (*btcec.PublicKey, error) {
+
+	if b.wallet.IsWatchOnly() {
+		return nil, base.ErrWatchOnlyAccount
+	}
+
+	acct, err := b.findAccountByNumber(
+		ctx, walletPath.KeyScope, walletPath.DerivationPath.Account,
+	)
+	if keychain.IsAccountNotFoundErr(err) &&
+		walletPath.KeyScope == b.chainKeyScope {
+
+		if ensureErr := b.ensureChainAccount(
+			ctx, walletPath.DerivationPath.Account,
+		); ensureErr != nil {
+			return nil, ensureErr
+		}
+
+		acct, err = b.findAccountByNumber(
+			ctx, walletPath.KeyScope,
+			walletPath.DerivationPath.Account,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if acct.IsWatchOnly {
+		return nil, base.ErrWatchOnlyAccount
+	}
+
+	// DerivePubKey derives from the neutered account extended public key,
+	// so hardened branch or child indices must derive through the private
+	// key and zero the secret immediately after extracting its public key.
+	derivPath := walletPath.DerivationPath
+	if derivPath.Branch >= hdkeychain.HardenedKeyStart ||
+		derivPath.Index >= hdkeychain.HardenedKeyStart {
+
+		privKey, err := b.wallet.DerivePrivKey(ctx, walletPath)
+		if err != nil {
+			return nil, err
+		}
+		defer privKey.Zero()
+
+		return privKey.PubKey(), nil
+	}
+
+	return b.wallet.DerivePubKey(ctx, newDerivePubKeyParams(walletPath))
+}
+
 // derivePrivKeyByBIP32Path derives the private key at walletPath directly,
 // initializing a missing purpose-1017 account on demand only when absent.
 func (b *BtcWallet) derivePrivKeyByBIP32Path(ctx context.Context,
@@ -226,6 +314,29 @@ func (b *BtcWallet) derivePrivKeyByBIP32Path(ctx context.Context,
 	return privKey, err
 }
 
+// computeRawSig executes Wallet.ComputeRawSig directly, creating a missing
+// purpose-1017 account on demand only when signing via an HD path whose custom
+// Lightning account has not yet been initialized.
+func (b *BtcWallet) computeRawSig(ctx context.Context,
+	params *base.RawSigParams) ([]byte, error) {
+
+	rawSig, err := b.wallet.ComputeRawSig(ctx, params)
+	if keychain.IsAccountNotFoundErr(err) &&
+		params.Path.KeyScope == b.chainKeyScope &&
+		!b.wallet.IsWatchOnly() {
+
+		if ensureErr := b.ensureChainAccount(
+			ctx, params.Path.DerivationPath.Account,
+		); ensureErr != nil {
+			return nil, ensureErr
+		}
+
+		rawSig, err = b.wallet.ComputeRawSig(ctx, params)
+	}
+
+	return rawSig, err
+}
+
 // deriveKeyByLocator attempts to derive a key stored in the wallet given a
 // valid key locator.
 func (b *BtcWallet) deriveKeyByLocator(
@@ -234,6 +345,65 @@ func (b *BtcWallet) deriveKeyByLocator(
 	return b.derivePrivKeyByBIP32Path(
 		context.Background(), b.locatorBIP32Path(keyLoc),
 	)
+}
+
+// resolveSigningKey resolves the BIP-32 derivation path, deriving the base
+// public key only when needBasePub is true (for revocation double tweaks)
+// without exporting private key material from the wallet.
+func (b *BtcWallet) resolveSigningKey(ctx context.Context,
+	keyDesc *keychain.KeyDescriptor, needBasePub bool) (base.BIP32Path,
+	*btcec.PublicKey, error) {
+
+	if !keyDesc.KeyLocator.IsEmpty() || keyDesc.PubKey == nil {
+		path := b.locatorBIP32Path(keyDesc.KeyLocator)
+
+		pubKey := keyDesc.PubKey
+		if needBasePub && pubKey == nil {
+			var err error
+			pubKey, err = b.deriveSpendablePubKeyByBIP32Path(
+				ctx, path,
+			)
+			if err != nil {
+				return base.BIP32Path{}, nil, err
+			}
+		}
+
+		return path, pubKey, nil
+	}
+
+	hash160 := address.Hash160(keyDesc.PubKey.SerializeCompressed())
+	addr, err := address.NewAddressWitnessPubKeyHash(hash160, b.netParams)
+	if err != nil {
+		return base.BIP32Path{}, nil, err
+	}
+
+	addrInfo, err := b.wallet.GetAddressInfo(ctx, base.GetAddressInfoQuery{
+		Addr:        addr,
+		SkipBalance: true,
+	})
+	switch {
+	case errors.Is(err, base.ErrAddressNotFound):
+		return b.locatorBIP32Path(keyDesc.KeyLocator),
+			keyDesc.PubKey, nil
+
+	case err != nil:
+		return base.BIP32Path{}, nil, err
+
+	case addrInfo.Derivation != nil:
+		return base.BIP32Path{
+			KeyScope: addrInfo.Derivation.KeyScope,
+			DerivationPath: waddrmgr.DerivationPath{
+				InternalAccount: addrInfo.Derivation.Account,
+				Account:         addrInfo.Derivation.Account,
+				Branch:          addrInfo.Derivation.Branch,
+				Index:           addrInfo.Derivation.Index,
+			},
+		}, addrInfo.PubKey, nil
+
+	default:
+		return base.BIP32Path{}, nil, fmt.Errorf("address %v "+
+			"has no derivation path", addr)
+	}
 }
 
 // fetchPrivKey attempts to retrieve the raw private key corresponding to the
@@ -359,26 +529,25 @@ func maybeTweakPrivKey(signDesc *input.SignDescriptor,
 func (b *BtcWallet) SignOutputRaw(tx *wire.MsgTx,
 	signDesc *input.SignDescriptor) (input.Signature, error) {
 
+	ctx := context.Background()
 	witnessScript := signDesc.WitnessScript
 
-	// First attempt to fetch the private key which corresponds to the
-	// specified public key.
-	privKey, err := b.fetchPrivKey(&signDesc.KeyDesc)
-	if err != nil {
-		return nil, err
-	}
-
-	// If a tweak (single or double) is specified, then we'll need to use
-	// this tweak to derive the final private key to be used for signing
-	// this output.
-	privKey, err = maybeTweakPrivKey(signDesc, privKey)
-	if err != nil {
-		return nil, err
-	}
-
-	// In case of a taproot output any signature is always a Schnorr
-	// signature, based on the new tapscript sighash algorithm.
 	if txscript.IsPayToTaproot(signDesc.Output.PkScript) {
+		// First attempt to fetch the private key which corresponds to the
+		// specified public key.
+		privKey, err := b.fetchPrivKey(&signDesc.KeyDesc)
+		if err != nil {
+			return nil, err
+		}
+
+		// If a tweak (single or double) is specified, then we'll need to use
+		// this tweak to derive the final private key to be used for signing
+		// this output.
+		privKey, err = maybeTweakPrivKey(signDesc, privKey)
+		if err != nil {
+			return nil, err
+		}
+
 		sigHashes := txscript.NewTxSigHashes(
 			tx, signDesc.PrevOutputFetcher,
 		)
@@ -436,19 +605,37 @@ func (b *BtcWallet) SignOutputRaw(tx *wire.MsgTx,
 		return sig, nil
 	}
 
-	// TODO(roasbeef): generate sighash midstate if not present?
-
-	amt := signDesc.Output.Value
-	sig, err := txscript.RawTxInWitnessSignature(
-		tx, signDesc.SigHashes, signDesc.InputIndex, amt,
-		witnessScript, signDesc.HashType, privKey,
+	path, basePub, err := b.resolveSigningKey(
+		ctx, &signDesc.KeyDesc, signDesc.DoubleTweak != nil,
 	)
 	if err != nil {
 		return nil, err
 	}
 
-	// Chop off the sighash flag at the end of the signature.
-	return ecdsa.ParseDERSignature(sig[:len(sig)-1])
+	tweak, err := buildKeyTweak(
+		basePub, signDesc.SingleTweak, signDesc.DoubleTweak,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	rawSig, err := b.computeRawSig(ctx, &base.RawSigParams{
+		Tx:         tx,
+		InputIndex: signDesc.InputIndex,
+		Output:     signDesc.Output,
+		SigHashes:  signDesc.SigHashes,
+		HashType:   signDesc.HashType,
+		Path:       path,
+		Tweak:      tweak,
+		Details: base.SegwitV0SpendDetails{
+			WitnessScript: witnessScript,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return ecdsa.ParseDERSignature(rawSig)
 }
 
 // ComputeInputScript generates a complete InputScript for the passed
