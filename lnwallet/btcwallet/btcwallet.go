@@ -620,10 +620,18 @@ func (b *BtcWallet) IsOurAddress(a address.Address) bool {
 // wallet.
 //
 // NOTE: This is a part of the WalletController interface.
-func (b *BtcWallet) AddressInfo(a address.Address) (waddrmgr.ManagedAddress,
-	error) {
+func (b *BtcWallet) AddressInfo(a address.Address) (*base.AddressInfo, error) {
+	info, err := b.wallet.GetAddressInfo(
+		context.Background(), base.GetAddressInfoQuery{
+			Addr:        a,
+			SkipBalance: true,
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
 
-	return b.wallet.AddressInfoDeprecated(a)
+	return &info, nil
 }
 
 // ListAccounts retrieves all accounts belonging to the wallet by default. A
@@ -832,14 +840,23 @@ func (b *BtcWallet) ListAddresses(name string,
 			if ok {
 				pubKey = pka.PubKey()
 
-				// There can be an error in two cases: Either
-				// the address isn't a managed pubkey address,
-				// which we already checked above, or the
-				// address is imported in which case we don't
-				// know the derivation path, and it will just be
-				// empty anyway.
 				_, _, derivationPath, _ =
-					Bip32DerivationFromAddress(pka)
+					Bip32DerivationFromAddress(&base.AddressInfo{
+						Addr:   pka.Address(),
+						PubKey: pka.PubKey(),
+						Derivation: func() *base.AddressDerivation {
+							scope, path, ok := pka.DerivationInfo()
+							if !ok {
+								return nil
+							}
+							return &base.AddressDerivation{
+								KeyScope: scope,
+								Account:  path.InternalAccount,
+								Branch:   path.Branch,
+								Index:    path.Index,
+							}
+						}(),
+					})
 			}
 			if pubKey != nil && isLndCustom {
 				addressString = hex.EncodeToString(

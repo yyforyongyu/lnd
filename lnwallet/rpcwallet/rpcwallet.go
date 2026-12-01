@@ -1028,20 +1028,20 @@ func (r *RPCKeyRing) remoteSign(tx *wire.MsgTx, signDesc *input.SignDescriptor,
 				"public key %x: %v", pubKeyBytes, err)
 		}
 
-		managedAddr, err := r.AddressInfo(addr)
+		addrInfo, err := r.AddressInfo(addr)
 		if err != nil {
 			return nil, fmt.Errorf("error fetching address info "+
 				"for public key %x: %v", pubKeyBytes, err)
 		}
 
-		pubKeyAddr, ok := managedAddr.(waddrmgr.ManagedPubKeyAddress)
-		if !ok {
+		if addrInfo.PubKey == nil || addrInfo.Derivation == nil {
 			return nil, fmt.Errorf("address derived for public "+
 				"key %x is not a p2wkh address", pubKeyBytes)
 		}
 
-		scope, path, _ := pubKeyAddr.DerivationInfo()
-		if scope.Purpose != keychain.BIP0043Purpose {
+		if addrInfo.Derivation.KeyScope.Purpose !=
+			keychain.BIP0043Purpose {
+
 			return nil, fmt.Errorf("address derived for public "+
 				"key %x is not in custom key scope %d'",
 				pubKeyBytes, keychain.BIP0043Purpose)
@@ -1050,8 +1050,8 @@ func (r *RPCKeyRing) remoteSign(tx *wire.MsgTx, signDesc *input.SignDescriptor,
 		// We now have all the information we need to complete our key
 		// locator information.
 		signDesc.KeyDesc.KeyLocator = keychain.KeyLocator{
-			Family: keychain.KeyFamily(path.InternalAccount),
-			Index:  path.Index,
+			Family: keychain.KeyFamily(addrInfo.Derivation.Account),
+			Index:  addrInfo.Derivation.Index,
 		}
 
 	// Case 2: Family and index only. This case is easy, we can just go
