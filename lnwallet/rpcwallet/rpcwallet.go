@@ -1030,6 +1030,26 @@ func (r *RPCKeyRing) remoteSign(tx *wire.MsgTx, signDesc *input.SignDescriptor,
 
 		addrInfo, err := r.AddressInfo(addr)
 		if err != nil {
+			// If the empty locator refers to multisig key (0, 0)
+			// derived via DeriveKey rather than AllocateNextKey,
+			// verify it directly against watchOnlyKeyRing.
+			if errors.Is(err, basewallet.ErrAddressNotFound) {
+				zeroLoc := keychain.KeyLocator{
+					Family: keychain.KeyFamilyMultiSig,
+					Index:  0,
+				}
+				desc, dErr := r.watchOnlyKeyRing.DeriveKey(
+					zeroLoc,
+				)
+				if dErr == nil && desc.PubKey.IsEqual(
+					signDesc.KeyDesc.PubKey,
+				) {
+
+					signDesc.KeyDesc.KeyLocator = zeroLoc
+					break
+				}
+			}
+
 			return nil, fmt.Errorf("error fetching address info "+
 				"for public key %x: %v", pubKeyBytes, err)
 		}
