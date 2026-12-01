@@ -320,7 +320,7 @@ type WalletController interface {
 
 	// AddressInfo returns the information about an address, if it's known
 	// to this wallet.
-	AddressInfo(a address.Address) (waddrmgr.ManagedAddress, error)
+	AddressInfo(a address.Address) (*base.AddressInfo, error)
 
 	// ListAccounts retrieves all accounts belonging to the wallet by
 	// default. A name and key scope filter can be provided to filter
@@ -727,8 +727,10 @@ func InternalKeyForAddr(wallet WalletController, netParams *chaincfg.Params,
 		// with the address. Callers can use the .Option() method to get
 		// an option value.
 		var managerErr waddrmgr.ManagerError
-		if errors.As(err, &managerErr) &&
-			managerErr.ErrorCode == waddrmgr.ErrAddressNotFound {
+		if errors.Is(err, base.ErrAddressNotFound) ||
+			(errors.As(err, &managerErr) &&
+				managerErr.ErrorCode ==
+					waddrmgr.ErrAddressNotFound) {
 
 			return none, nil
 		}
@@ -742,26 +744,25 @@ func InternalKeyForAddr(wallet WalletController, netParams *chaincfg.Params,
 		return none, nil
 	}
 
-	// Imported addresses do not provide private keys, so they do not
-	// implement waddrmgr.ManagedPubKeyAddress. See RPC ImportTapscript.
-	if walletAddr.Imported() {
+	// Imported addresses do not provide private keys, so they carry no
+	// wallet-derived internal key. See RPC ImportTapscript.
+	if walletAddr.Imported {
 		return none, nil
 	}
 
-	pubKeyAddr, ok := walletAddr.(waddrmgr.ManagedPubKeyAddress)
-	if !ok {
-		return none, fmt.Errorf("expected pubkey addr, got %T",
+	if walletAddr.PubKey == nil || walletAddr.Derivation == nil {
+		return none, fmt.Errorf("expected pubkey addr, got %+v",
 			walletAddr)
 	}
 
-	_, derivationPath, _ := pubKeyAddr.DerivationInfo()
-
 	return fn.Some[keychain.KeyDescriptor](keychain.KeyDescriptor{
 		KeyLocator: keychain.KeyLocator{
-			Family: keychain.KeyFamily(derivationPath.Account),
-			Index:  derivationPath.Index,
+			Family: keychain.KeyFamily(
+				walletAddr.Derivation.Account,
+			),
+			Index: walletAddr.Derivation.Index,
 		},
-		PubKey: pubKeyAddr.PubKey(),
+		PubKey: walletAddr.PubKey,
 	}), nil
 }
 

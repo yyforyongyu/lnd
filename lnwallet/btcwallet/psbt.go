@@ -698,37 +698,36 @@ func Bip32DerivationFromKeyDesc(keyDesc keychain.KeyDescriptor,
 // Bip32DerivationFromAddress returns the default and Taproot BIP-0032 key
 // derivation information from the given managed address.
 func Bip32DerivationFromAddress(
-	addr waddrmgr.ManagedAddress) (*psbt.Bip32Derivation,
+	addr *wallet.AddressInfo) (*psbt.Bip32Derivation,
 	*psbt.TaprootBip32Derivation, string, error) {
 
-	pubKeyAddr, ok := addr.(waddrmgr.ManagedPubKeyAddress)
-	if !ok {
+	if addr == nil || addr.PubKey == nil {
 		return nil, nil, "", fmt.Errorf("address is not a pubkey " +
 			"address")
 	}
 
-	scope, derivationInfo, haveInfo := pubKeyAddr.DerivationInfo()
-	if !haveInfo {
+	if addr.Derivation == nil {
 		return nil, nil, "", fmt.Errorf("address is an imported " +
 			"public key, can't derive BIP32 path")
 	}
 
+	scope := addr.Derivation.KeyScope
 	bip32Derivation := &psbt.Bip32Derivation{
-		PubKey: pubKeyAddr.PubKey().SerializeCompressed(),
+		PubKey:               addr.PubKey.SerializeCompressed(),
+		MasterKeyFingerprint: addr.Derivation.MasterKeyFingerprint,
 		Bip32Path: []uint32{
 			scope.Purpose + hdkeychain.HardenedKeyStart,
 			scope.Coin + hdkeychain.HardenedKeyStart,
-			derivationInfo.InternalAccount +
-				hdkeychain.HardenedKeyStart,
-			derivationInfo.Branch,
-			derivationInfo.Index,
+			addr.Derivation.Account + hdkeychain.HardenedKeyStart,
+			addr.Derivation.Branch,
+			addr.Derivation.Index,
 		},
 	}
 
 	derivationPath := fmt.Sprintf(
 		"m/%d'/%d'/%d'/%d/%d", scope.Purpose, scope.Coin,
-		derivationInfo.InternalAccount, derivationInfo.Branch,
-		derivationInfo.Index,
+		addr.Derivation.Account, addr.Derivation.Branch,
+		addr.Derivation.Index,
 	)
 
 	return bip32Derivation, &psbt.TaprootBip32Derivation{
