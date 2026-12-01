@@ -1009,7 +1009,7 @@ func createWalletUnlockerService(cfg *Config) *walletunlocker.UnlockerService {
 
 	return walletunlocker.New(
 		cfg.ActiveNetParams.Params, macaroonFiles,
-		cfg.ResetWalletTransactions, nil,
+		cfg.ResetWalletTransactions,
 	)
 }
 
