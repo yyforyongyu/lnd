@@ -159,7 +159,7 @@ func (w *mockWalletController) ImportPublicKey(*btcec.PublicKey,
 
 // ImportTaprootScript currently returns a dummy value.
 func (w *mockWalletController) ImportTaprootScript(waddrmgr.KeyScope,
-	*waddrmgr.Tapscript) (waddrmgr.ManagedAddress, error) {
+	*waddrmgr.Tapscript) (*base.AddressInfo, error) {
 
 	return nil, nil
 }
