@@ -3,6 +3,7 @@ package btcwallet
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"math"
 	"path/filepath"
 	"testing"
@@ -17,10 +18,14 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/chain"
+	"github.com/btcsuite/btcwallet/snacl"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
+	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/lightningnetwork/lnd/blockcache"
+	"github.com/lightningnetwork/lnd/keychain"
+	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/lnmock"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/stretchr/testify/mock"
@@ -646,6 +651,183 @@ func TestFetchTxError(t *testing.T) {
 	// Verify FetchTx returns a nil tx alongside wallet.ErrWalletStopped.
 	require.Nil(t, gotTx)
 	require.ErrorIs(t, err, wallet.ErrWalletStopped)
+}
+
+// TestMigrateWatchOnlyKVDBPurgesKeysSuccess verifies that reopening a spendable
+// KVDB wallet with WatchOnly and MigrateWatchOnly converts the wallet inside
+// btcwallet.New before InternalWallet() is captured by BtcWalletKeyRing,
+// preserving KeyFamilyNodeKey public-key derivation while purging private keys.
+func TestMigrateWatchOnlyKVDBPurgesKeysSuccess(t *testing.T) {
+	// Arrange: Configure fast scrypt, create a spendable legacy bbolt
+	// wallet, and record the expected KeyFamilyNodeKey public key before
+	// migrating to watch-only.
+	fastScrypt := waddrmgr.FastScryptOptions
+	waddrmgr.DefaultScryptOptions = fastScrypt
+	keyGen := func(passphrase *[]byte, _ *waddrmgr.ScryptOptions) (
+		*snacl.SecretKey, error) {
+
+		return snacl.NewSecretKey(
+			passphrase, fastScrypt.N, fastScrypt.R, fastScrypt.P,
+		)
+	}
+	waddrmgr.SetSecretKeyGen(keyGen)
+
+	seedBytes, err := hex.DecodeString("4a7611b6979ba7c4bc5c5cd2239b2973")
+	require.NoError(t, err)
+
+	pubPass := []byte("kvdb-migrate-pub-pass")
+	privPass := []byte("kvdb-migrate-priv-pass")
+	params := &chaincfg.RegressionNetParams
+	boltDir := t.TempDir()
+
+	loader := wallet.NewLoader(params, boltDir, true, time.Minute, 0)
+	_, err = loader.CreateNewWallet(
+		pubPass, privPass, seedBytes, time.Time{},
+	)
+	require.NoError(t, err)
+	require.NoError(t, loader.UnloadWallet())
+	require.FileExists(t, filepath.Join(boltDir, "wallet.db"))
+
+	boltCfg := &kvdb.BoltBackendConfig{
+		DBPath:     boltDir,
+		DBFileName: "wallet.db",
+		DBTimeout:  kvdb.DefaultDBTimeout,
+	}
+
+	mgrCfg := wallet.ManagerConfig{
+		Backend: wallet.DBBackendKVDB,
+		OpenKVDB: func(openCtx context.Context) (
+			walletdb.DB, error) {
+
+			if err := openCtx.Err(); err != nil {
+				return nil, err
+			}
+
+			return kvdb.GetBoltBackend(boltCfg)
+		},
+	}
+
+	nodeKeyLoc := keychain.KeyLocator{
+		Family: keychain.KeyFamilyNodeKey,
+		Index:  0,
+	}
+
+	refChain := newGenesisMockChain(t)
+	refWC, err := New(Config{
+		PrivatePass:   privPass,
+		PublicPass:    pubPass,
+		NetParams:     params,
+		CoinType:      params.HDCoinType,
+		ChainSource:   refChain,
+		ManagerConfig: &mgrCfg,
+	}, blockcache.NewBlockCache(1024))
+	require.NoError(t, err)
+	require.NoError(t, refWC.Start())
+
+	refKeyRing := keychain.NewBtcWalletKeyRing(
+		refWC.InternalWallet(), params.HDCoinType,
+	)
+	expectedNodeDesc, err := refKeyRing.DeriveKey(nodeKeyLoc)
+	require.NoError(t, err)
+	require.NoError(t, refWC.Stop())
+
+	// Act: Reopen with WatchOnly and MigrateWatchOnly, bind
+	// BtcWalletKeyRing to wc.InternalWallet() immediately after New and
+	// before Start(), then start wc and derive KeyFamilyNodeKey index 0.
+	chainSrc := newGenesisMockChain(t)
+	wc, err := New(Config{
+		PrivatePass:      privPass,
+		PublicPass:       pubPass,
+		NetParams:        params,
+		CoinType:         params.HDCoinType,
+		ChainSource:      chainSrc,
+		ManagerConfig:    &mgrCfg,
+		WatchOnly:        true,
+		MigrateWatchOnly: true,
+	}, blockcache.NewBlockCache(1024))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, wc.Stop())
+	})
+
+	keyRing := keychain.NewBtcWalletKeyRing(
+		wc.InternalWallet(), params.HDCoinType,
+	)
+	require.NoError(t, wc.Start())
+
+	nodeDesc, err := keyRing.DeriveKey(nodeKeyLoc)
+	require.NoError(t, err)
+
+	_, privErr := keyRing.DerivePrivKey(keychain.KeyDescriptor{
+		KeyLocator: nodeKeyLoc,
+	})
+
+	// Assert: Verify watch-only state, public-key parity, and purged
+	// private-key material.
+	expectedPubHex := hex.EncodeToString(
+		expectedNodeDesc.PubKey.SerializeCompressed(),
+	)
+	actualPubHex := hex.EncodeToString(
+		nodeDesc.PubKey.SerializeCompressed(),
+	)
+	require.True(t, wc.InternalWallet().IsWatchOnly())
+	require.Equal(t, expectedPubHex, actualPubHex)
+	require.Error(t, privErr)
+}
+
+// TestMigrateWatchOnlyKVDBDataSourceRetry verifies that a failed migration
+// releases the Bolt file so a retry can convert the same wallet.
+func TestMigrateWatchOnlyKVDBDataSourceRetry(t *testing.T) {
+	// Arrange: Create a spendable legacy wallet and give New a file-backed
+	// config. A short open timeout makes a leaked Bolt lock fail promptly.
+	params := &chaincfg.RegressionNetParams
+	boltDir := t.TempDir()
+	pubPass := []byte("migration-public")
+	privPass := []byte("migration-private")
+	const boltTimeout = 500 * time.Millisecond
+	loader := wallet.NewLoader(params, boltDir, true, boltTimeout, 0)
+	_, err := loader.CreateNewWallet(
+		pubPass, privPass, seedBytes, time.Time{},
+	)
+	require.NoError(t, err)
+	require.NoError(t, loader.UnloadWallet())
+
+	mgrCfg := wallet.ManagerConfig{
+		Backend:    wallet.DBBackendKVDB,
+		DataSource: filepath.Join(boltDir, "wallet.db"),
+		Timeout:    boltTimeout,
+	}
+	cfg := Config{
+		PrivatePass:      []byte("wrong-private"),
+		PublicPass:       pubPass,
+		NetParams:        params,
+		CoinType:         params.HDCoinType,
+		ChainSource:      newGenesisMockChain(t),
+		ManagerConfig:    &mgrCfg,
+		WatchOnly:        true,
+		MigrateWatchOnly: true,
+	}
+
+	// Act: Fail conversion with the wrong private passphrase, then retry
+	// with the correct credentials and a fresh chain source.
+	cache := blockcache.NewBlockCache(1024)
+	failed, migrateErr := New(cfg, cache)
+	require.Nil(t, failed)
+	cfg.PrivatePass = privPass
+	cfg.ChainSource = newGenesisMockChain(t)
+	migrated, err := New(cfg, cache)
+
+	// Assert: The retry can acquire the Bolt lock and finish conversion.
+	// The first error confirms the wallet reached private-key validation.
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, migrated.Stop())
+	})
+	require.True(t, migrated.InternalWallet().IsWatchOnly())
+
+	var passErr waddrmgr.ManagerError
+	require.ErrorAs(t, migrateErr, &passErr)
+	require.Equal(t, waddrmgr.ErrWrongPassphrase, passErr.ErrorCode)
 }
 
 // TestListAccountsLightningScope verifies that querying an explicit Lightning
