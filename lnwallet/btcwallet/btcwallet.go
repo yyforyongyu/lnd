@@ -101,6 +101,8 @@ type ManagedWallet interface {
 	base.TxPublisher
 	base.PsbtManager
 	base.UnsafeSigner
+
+	IsWatchOnly() bool
 }
 
 var _ ManagedWallet = (*base.Wallet)(nil)
