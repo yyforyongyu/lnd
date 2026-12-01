@@ -521,8 +521,7 @@ func TestSignCompactWithAddrSuccess(t *testing.T) {
 
 // TestSignCompactWithAddrError verifies that SignCompactWithAddr enforces
 // public-boundary validation for nil addresses and non-32-byte digests and
-// wraps waddrmgr.ErrAddressNotFound when given an address not owned by the
-// wallet.
+// wraps base.ErrAddressNotFound when given an address not owned by the wallet.
 func TestSignCompactWithAddrError(t *testing.T) {
 	// Arrange: Initialize a test regtest wallet, derive one owned address
 	// for digest-length checks, and prepare a valid 32-byte digest shared
@@ -587,11 +586,8 @@ func TestSignCompactWithAddrError(t *testing.T) {
 		)
 
 		// Assert: Confirm nil signature bytes and that the returned
-		// error wraps waddrmgr.ManagerError with ErrAddressNotFound.
+		// error wraps base.ErrAddressNotFound.
 		require.Nil(t, sigBytes)
-
-		var mgrErr waddrmgr.ManagerError
-		require.ErrorAs(t, signErr, &mgrErr)
-		require.Equal(t, waddrmgr.ErrAddressNotFound, mgrErr.ErrorCode)
+		require.ErrorIs(t, signErr, base.ErrAddressNotFound)
 	})
 }
