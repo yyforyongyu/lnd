@@ -398,7 +398,7 @@ type WalletController interface {
 	// used for funding PSBTs. Only tracking the balance and UTXOs is
 	// currently supported.
 	ImportTaprootScript(scope waddrmgr.KeyScope,
-		tapscript *waddrmgr.Tapscript) (waddrmgr.ManagedAddress, error)
+		tapscript *waddrmgr.Tapscript) (*base.AddressInfo, error)
 
 	// SendOutputs funds, signs, and broadcasts a Bitcoin transaction paying
 	// out to the specified outputs. In the case the wallet has insufficient
