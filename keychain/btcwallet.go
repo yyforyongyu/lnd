@@ -1,7 +1,9 @@
 package keychain
 
 import (
+	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -37,6 +39,12 @@ var (
 	// stored within the top-level waleltdb buckets of btcwallet.
 	waddrmgrNamespaceKey = []byte("waddrmgr")
 )
+
+// AccountCreator creates managed wallet accounts for Lightning key families.
+type AccountCreator interface {
+	NewAccount(ctx context.Context,
+		params wallet.NewAccountParams) (*wallet.AccountInfo, error)
+}
 
 // BtcWalletKeyRing is an implementation of both the KeyRing and SecretKeyRing
 // interfaces backed by btcwallet's internal root waddrmgr. Internally, we'll
@@ -76,6 +84,77 @@ func NewBtcWalletKeyRing(w wallet.Interface, coinType uint32) SecretKeyRing {
 	return &BtcWalletKeyRing{
 		wallet:        w,
 		chainKeyScope: chainKeyScope,
+	}
+}
+
+// LightningAccountName returns the canonical wallet account name for a
+// purpose-1017 Lightning key-family account number. Account 0
+// (KeyFamilyMultiSig) uses waddrmgr.DefaultAccountName ("default") and all
+// higher families use "act:<account>".
+func LightningAccountName(account uint32) string {
+	if account == uint32(KeyFamilyMultiSig) {
+		return waddrmgr.DefaultAccountName
+	}
+
+	return fmt.Sprintf("act:%v", account)
+}
+
+// IsAccountNotFoundErr reports whether err indicates a missing account or key
+// scope across managed wallet and legacy waddrmgr sentinels.
+func IsAccountNotFoundErr(err error) bool {
+	return errors.Is(err, wallet.ErrAccountNotFound) ||
+		waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound) ||
+		waddrmgr.IsError(err, waddrmgr.ErrScopeNotFound)
+}
+
+// EnsureLightningAccount idempotently creates the purpose-1017 Lightning
+// key-family account on w with NoChainSync enabled, ignoring duplicate-account
+// errors across SQL and legacy KVDB backends.
+func EnsureLightningAccount(ctx context.Context, w AccountCreator,
+	chainKeyScope waddrmgr.KeyScope, account uint32) error {
+
+	acctNum := wallet.AccountNumber(account)
+	schema := lightningAddrSchema
+	_, err := w.NewAccount(ctx, wallet.NewAccountParams{
+		Scope:         chainKeyScope,
+		AddrSchema:    &schema,
+		Name:          LightningAccountName(account),
+		AccountNumber: &acctNum,
+		NoChainSync:   true,
+	})
+	if err != nil && !errors.Is(err, wallet.ErrAccountAlreadyExists) &&
+		!waddrmgr.IsError(err, waddrmgr.ErrDuplicateAccount) {
+
+		return err
+	}
+
+	return nil
+}
+
+// WatchOnlyAccountName returns the persisted legacy watch-only account name
+// for account under scope. Pre-upgrade watch-only wallets store account zero
+// as "default" and higher accounts as "<scope>/<index>'".
+func WatchOnlyAccountName(scope waddrmgr.KeyScope, account uint32) string {
+	if account == 0 {
+		return waddrmgr.DefaultAccountName
+	}
+
+	return fmt.Sprintf("%s/%d'", scope.String(), account)
+}
+
+// LightningBIP32Path constructs the full BIP-32 path for keyLoc under
+// chainKeyScope.
+func LightningBIP32Path(chainKeyScope waddrmgr.KeyScope,
+	keyLoc KeyLocator) wallet.BIP32Path {
+
+	return wallet.BIP32Path{
+		KeyScope: chainKeyScope,
+		DerivationPath: waddrmgr.DerivationPath{
+			InternalAccount: uint32(keyLoc.Family),
+			Account:         uint32(keyLoc.Family),
+			Branch:          0,
+			Index:           keyLoc.Index,
+		},
 	}
 }
 
