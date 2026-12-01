@@ -3511,6 +3511,6 @@ func (w *WalletKit) ImportTapscript(_ context.Context,
 	}
 
 	return &ImportTapscriptResponse{
-		P2TrAddress: addr.Address().String(),
+		P2TrAddress: addr.Addr.String(),
 	}, nil
 }
