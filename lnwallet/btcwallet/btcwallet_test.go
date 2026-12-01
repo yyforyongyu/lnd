@@ -8,6 +8,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -15,6 +16,7 @@ import (
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wtxmgr"
+	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/lnmock"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/stretchr/testify/mock"
@@ -59,6 +61,48 @@ func (w *lockedOutpointWallet) LeaseOutputDeprecated(wtxmgr.LockID, wire.OutPoin
 	return time.Time{}, nil
 }
 
+// newGenesisMockChain builds a mock.Mock-backed chain.Interface anchored at
+// params's genesis block for fast wallet unit tests and benchmarks.
+func newGenesisMockChain(t testing.TB,
+	params *chaincfg.Params) *lnmock.MockChain {
+
+	t.Helper()
+
+	genesisHash := params.GenesisHash
+	genesisHeader := &params.GenesisBlock.Header
+
+	chainSrc := &lnmock.MockChain{}
+	eventSub := lnmock.NewIdleEventSubscription(chainSrc)
+	notifChan := make(chan any)
+	t.Cleanup(func() {
+		close(notifChan)
+		eventSub.AssertExpectations(t)
+		chainSrc.AssertExpectations(t)
+	})
+
+	chainSrc.On("Start").Return(nil).Once()
+	chainSrc.On("Stop").Return().Maybe()
+	chainSrc.On("WaitForShutdown").Return().Maybe()
+	chainSrc.On("BackEnd").Return("mock").Maybe()
+	chainSrc.On("Notifications").Return((<-chan any)(notifChan)).Maybe()
+	chainSrc.On("SubscribeChainEvents",
+		mock.Anything,
+	).Return(eventSub).Maybe()
+	chainSrc.On("WatchAddrsFromTip",
+		mock.Anything, mock.Anything,
+	).Return(nil).Maybe()
+	chainSrc.On("NotifySpent", mock.Anything).Return(nil).Maybe()
+	chainSrc.On("NotifyBlocks").Return(nil).Maybe()
+	chainSrc.On("IsCurrent").Return(true).Maybe()
+	chainSrc.On("GetBestBlock").Return(genesisHash, int32(0), nil).Maybe()
+	chainSrc.On("GetBlockHash", int64(0)).Return(genesisHash, nil).Maybe()
+	chainSrc.On("GetBlockHeader",
+		genesisHash,
+	).Return(genesisHeader, nil).Maybe()
+
+	return chainSrc
+}
+
 // derivePrivKeyByBIP32PathForTest resolves path via BtcWallet.resolveBIP32Path
 // and derives the corresponding private key from the internal wallet for test
 // fixtures.
@@ -78,6 +122,34 @@ func derivePrivKeyByBIP32PathForTest(w *BtcWallet,
 	}
 
 	return privKey, nil
+}
+
+// newSQLiteUnitTestWallet creates and starts an unlocked unit-test BtcWallet
+// in t.TempDir() using MockChain for fast unit tests.
+func newSQLiteUnitTestWallet(t *testing.T) *BtcWallet {
+	t.Helper()
+
+	params := &chaincfg.RegressionNetParams
+	chainSrc := newGenesisMockChain(t, params)
+	loaderOpt := LoaderWithLocalWalletDB(t.TempDir(), false, time.Minute)
+	cfg := Config{
+		PrivatePass:   []byte("unit-test-pass"),
+		HdSeed:        seedBytes,
+		NetParams:     params,
+		CoinType:      params.HDCoinType,
+		ChainSource:   chainSrc,
+		LoaderOptions: []LoaderOption{loaderOpt},
+	}
+
+	w, err := New(cfg, blockcache.NewBlockCache(1024))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, w.Stop())
+	})
+
+	require.NoError(t, w.Start())
+
+	return w
 }
 
 // TestLeaseOutputRejectsInMemoryLock verifies that the legacy lease path
