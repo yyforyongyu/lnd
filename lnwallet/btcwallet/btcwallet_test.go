@@ -7,10 +7,8 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
-	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btcd/wire/v2"
 	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/chain"
@@ -419,90 +417,66 @@ func TestTransactionDetailsPage(t *testing.T) {
 	}
 }
 
-// TestCheckMempoolAcceptance asserts the CheckMempoolAcceptance behaves as
-// expected.
+// mockTxPublisher mocks base.TxPublisher for adapter forwarding tests.
+type mockTxPublisher struct {
+	ManagedWallet
+	mock.Mock
+}
+
+// CheckMempoolAcceptance records a mempool acceptance preflight call.
+func (m *mockTxPublisher) CheckMempoolAcceptance(ctx context.Context,
+	tx *wire.MsgTx) error {
+
+	args := m.Called(ctx, tx)
+
+	return args.Error(0)
+}
+
+// TestCheckMempoolAcceptance verifies that CheckMempoolAcceptance forwards the
+// tx to the wallet's TxPublisher and propagates acceptance and rejection
+// outcomes.
 func TestCheckMempoolAcceptance(t *testing.T) {
 	t.Parallel()
 
-	rt := require.New(t)
-
-	// Create a mock chain.Interface.
-	mockChain := &lnmock.MockChain{}
-	defer mockChain.AssertExpectations(t)
-
-	// Create a test tx and a test max feerate.
-	tx := wire.NewMsgTx(2)
-	maxFeeRate := float64(0)
-
-	// Create a test wallet.
-	wallet := &BtcWallet{
-		chain: mockChain,
+	testCases := []struct {
+		name    string
+		mockErr error
+		expErr  error
+	}{
+		{
+			name:    "accepted",
+			mockErr: nil,
+			expErr:  nil,
+		},
+		{
+			name:    "rejected",
+			mockErr: chain.ErrInsufficientFee,
+			expErr:  chain.ErrInsufficientFee,
+		},
 	}
 
-	// Assert that when the chain backend doesn't support
-	// `TestMempoolAccept`, an error is returned.
-	//
-	// Mock the chain backend to not support `TestMempoolAccept`.
-	mockChain.On("TestMempoolAccept", []*wire.MsgTx{tx}, maxFeeRate).Return(
-		nil, rpcclient.ErrBackendVersion).Once()
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	err := wallet.CheckMempoolAcceptance(tx)
-	rt.ErrorIs(err, rpcclient.ErrBackendVersion)
+			// Arrange: Build a BtcWallet with a wallet mock
+			// configured to return tc.mockErr once for the tx.
+			publisher := &mockTxPublisher{}
+			w := &BtcWallet{
+				wallet: publisher,
+			}
+			tx := wire.NewMsgTx(2)
+			publisher.On("CheckMempoolAcceptance",
+				mock.Anything, tx,
+			).Return(tc.mockErr).Once()
 
-	// Assert that when the chain backend doesn't implement
-	// `TestMempoolAccept`, an error is returned.
-	//
-	// Mock the chain backend to not support `TestMempoolAccept`.
-	mockChain.On("TestMempoolAccept", []*wire.MsgTx{tx}, maxFeeRate).Return(
-		nil, chain.ErrUnimplemented).Once()
+			// Act: Forward the mempool acceptance check.
+			err := w.CheckMempoolAcceptance(tx)
 
-	// Now call the method under test.
-	err = wallet.CheckMempoolAcceptance(tx)
-	rt.ErrorIs(err, chain.ErrUnimplemented)
-
-	// Assert that when the returned results are not as expected, an error
-	// is returned.
-	//
-	// Mock the chain backend to return more than one result.
-	results := []*btcjson.TestMempoolAcceptResult{
-		{Txid: "txid1", Allowed: true},
-		{Txid: "txid2", Allowed: false},
+			// Assert: Verify the returned verdict matches tc.expErr
+			// and the publisher mock expectation was satisfied.
+			require.ErrorIs(t, err, tc.expErr)
+			publisher.AssertExpectations(t)
+		})
 	}
-	mockChain.On("TestMempoolAccept", []*wire.MsgTx{tx}, maxFeeRate).Return(
-		results, nil).Once()
-
-	// Now call the method under test.
-	err = wallet.CheckMempoolAcceptance(tx)
-	rt.ErrorContains(err, "expected 1 result from TestMempoolAccept")
-
-	// Assert that when the tx is rejected, the reason is converted to an
-	// RPC error and returned.
-	//
-	// Mock the chain backend to return one result.
-	results = []*btcjson.TestMempoolAcceptResult{{
-		Txid:         tx.TxHash().String(),
-		Allowed:      false,
-		RejectReason: "insufficient fee",
-	}}
-	mockChain.On("TestMempoolAccept", []*wire.MsgTx{tx}, maxFeeRate).Return(
-		results, nil).Once()
-	mockChain.On("MapRPCErr", mock.Anything).Return(
-		chain.ErrInsufficientFee).Once()
-
-	// Now call the method under test.
-	err = wallet.CheckMempoolAcceptance(tx)
-	rt.ErrorIs(err, chain.ErrInsufficientFee)
-
-	// Assert that when the tx is accepted, no error is returned.
-	//
-	// Mock the chain backend to return one result.
-	results = []*btcjson.TestMempoolAcceptResult{
-		{Txid: tx.TxHash().String(), Allowed: true},
-	}
-	mockChain.On("TestMempoolAccept", []*wire.MsgTx{tx}, maxFeeRate).Return(
-		results, nil).Once()
-
-	// Now call the method under test.
-	err = wallet.CheckMempoolAcceptance(tx)
-	rt.NoError(err)
 }
