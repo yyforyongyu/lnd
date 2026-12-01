@@ -177,6 +177,41 @@ func (b *BtcWallet) FundPsbt(packet *psbt.Packet, minConfs int32,
 	return result.ChangeIndex, nil
 }
 
+// clonePsbtPacket deep-copies packet through wire serialization on a detached
+// header copy whose sortable input and output slices are cloned first so
+// psbt.Packet.Serialize never reorders caller-owned metadata in place.
+func clonePsbtPacket(packet *psbt.Packet) (*psbt.Packet, error) {
+	detached := *packet
+	detached.Inputs = slices.Clone(packet.Inputs)
+	for i := range detached.Inputs {
+		in := &detached.Inputs[i]
+		in.PartialSigs = slices.Clone(in.PartialSigs)
+		in.Bip32Derivation = slices.Clone(in.Bip32Derivation)
+		in.TaprootScriptSpendSig = slices.Clone(
+			in.TaprootScriptSpendSig,
+		)
+		in.TaprootLeafScript = slices.Clone(in.TaprootLeafScript)
+		in.TaprootBip32Derivation = slices.Clone(
+			in.TaprootBip32Derivation,
+		)
+	}
+	detached.Outputs = slices.Clone(packet.Outputs)
+	for i := range detached.Outputs {
+		out := &detached.Outputs[i]
+		out.Bip32Derivation = slices.Clone(out.Bip32Derivation)
+		out.TaprootBip32Derivation = slices.Clone(
+			out.TaprootBip32Derivation,
+		)
+	}
+
+	var raw bytes.Buffer
+	if err := detached.Serialize(&raw); err != nil {
+		return nil, err
+	}
+
+	return psbt.NewFromRawBytes(&raw, false)
+}
+
 // isNonMatchingOriginErr reports whether err indicates that rawPath belongs to
 // an absent, watch-only, or invalid-child co-signer key rather than an
 // operational Store or vault failure.
@@ -302,6 +337,97 @@ func extractPsbtInputTweaks(in *psbt.PInput) ([]byte, *btcec.PrivateKey) {
 	return nil, nil
 }
 
+// preparePsbtInput computes any key tweak for origIn and, when a pure SegWit
+// v0 input lists multiple spendable keys owned by this local wallet, returns
+// the first local derivation so the caller can narrow a lazy copy before
+// calling Wallet.SignPsbt.
+func (b *BtcWallet) preparePsbtInput(ctx context.Context, idx int,
+	origIn *psbt.PInput, ensured map[uint32]struct{}) (wallet.KeyTweak,
+	*psbt.Bip32Derivation, error) {
+
+	if err := b.ensurePsbtChainAccounts(ctx, origIn, ensured); err != nil {
+		return wallet.KeyTweak{}, nil, err
+	}
+
+	singleTweak, doubleTweak := extractPsbtInputTweaks(origIn)
+
+	var (
+		selectedTweak wallet.KeyTweak
+		haveTweak     bool
+	)
+	if singleTweak != nil {
+		var err error
+		selectedTweak, err = buildKeyTweak(nil, singleTweak, nil)
+		if err != nil {
+			return wallet.KeyTweak{}, nil, fmt.Errorf(
+				"input %d invalid key tweak: %w", idx, err,
+			)
+		}
+		haveTweak = true
+	}
+
+	pureSegWitMulti := len(origIn.TaprootBip32Derivation) == 0 &&
+		len(origIn.Bip32Derivation) > 1
+	needDoublePub := doubleTweak != nil
+
+	// Count up to two spendable local BIP32 derivations on pure SegWit v0
+	// inputs so 2-of-2 local P2WSH inputs can narrow to the first local
+	// key while still resolving any double-tweak base pubkey.
+	var (
+		firstSegwitLocal *psbt.Bip32Derivation
+		localSegwitCount int
+	)
+	if pureSegWitMulti || needDoublePub {
+		for _, d := range origIn.Bip32Derivation {
+			match, ok, err := b.evaluateSpendablePsbtOrigin(
+				ctx, idx, d.Bip32Path, d.PubKey, false,
+				doubleTweak, selectedTweak,
+			)
+			if err != nil {
+				return wallet.KeyTweak{}, nil, err
+			}
+			if !ok {
+				continue
+			}
+
+			if !haveTweak && needDoublePub {
+				selectedTweak = match.tweak
+				haveTweak = true
+			}
+			localSegwitCount++
+			if localSegwitCount == 1 {
+				cloned := *d
+				firstSegwitLocal = &cloned
+			}
+			if !pureSegWitMulti || localSegwitCount > 1 {
+				break
+			}
+		}
+	}
+
+	if needDoublePub && !haveTweak {
+		for _, d := range origIn.TaprootBip32Derivation {
+			match, ok, err := b.evaluateSpendablePsbtOrigin(
+				ctx, idx, d.Bip32Path, d.XOnlyPubKey, true,
+				doubleTweak, selectedTweak,
+			)
+			if err != nil {
+				return wallet.KeyTweak{}, nil, err
+			}
+			if ok {
+				selectedTweak = match.tweak
+				break
+			}
+		}
+	}
+
+	if localSegwitCount <= 1 {
+		firstSegwitLocal = nil
+	}
+
+	return selectedTweak, firstSegwitLocal, nil
+}
+
 // SignPsbt expects a partial transaction with all inputs and outputs fully
 // declared and tries to sign all unsigned inputs that have all required fields
 // (UTXO information, BIP32 derivation information, witness or sig scripts) set.
@@ -321,8 +447,9 @@ func (b *BtcWallet) SignPsbt(packet *psbt.Packet) ([]uint32, error) {
 	ctx := context.Background()
 
 	var (
-		walletTweaks map[int]wallet.KeyTweak
-		ensuredAccts = make(map[uint32]struct{})
+		workingPacket *psbt.Packet
+		walletTweaks  map[int]wallet.KeyTweak
+		ensuredAccts  = make(map[uint32]struct{})
 	)
 	for idx := range packet.Inputs {
 		in := &packet.Inputs[idx]
@@ -337,52 +464,25 @@ func (b *BtcWallet) SignPsbt(packet *psbt.Packet) ([]uint32, error) {
 			continue
 		}
 
-		// Initialize locally spendable Lightning accounts before the
-		// wallet resolves input origins against its account store.
-		if err := b.ensurePsbtChainAccounts(ctx, in, ensuredAccts); err != nil {
+		tweak, firstSegwitLocal, err := b.preparePsbtInput(
+			ctx, idx, in, ensuredAccts,
+		)
+		if err != nil {
 			return nil, err
 		}
 
-		singleTweak, doubleTweak := extractPsbtInputTweaks(in)
-		var tweak wallet.KeyTweak
-		if singleTweak != nil {
-			tweak, err = buildKeyTweak(nil, singleTweak, nil)
-			if err != nil {
-				return nil, fmt.Errorf(
-					"input %d invalid key tweak: %w", idx, err,
-				)
-			}
-		} else if doubleTweak != nil {
-			// A revocation tweak requires the untweaked local public
-			// key. Use the same origin checks for both script families.
-			for _, origin := range in.Bip32Derivation {
-				match, ok, err := b.evaluateSpendablePsbtOrigin(
-					ctx, idx, origin.Bip32Path, origin.PubKey,
-					false, doubleTweak, tweak,
-				)
+		// Wallet.SignPsbt accepts at most one spendable local BIP32
+		// origin on an input, so lazily clone packet only when a pure
+		// SegWit v0 input has multiple spendable local origins.
+		if firstSegwitLocal != nil {
+			if workingPacket == nil {
+				workingPacket, err = clonePsbtPacket(packet)
 				if err != nil {
 					return nil, err
 				}
-				if ok {
-					tweak = match.tweak
-					break
-				}
 			}
-			if tweak == (wallet.KeyTweak{}) {
-				for _, origin := range in.TaprootBip32Derivation {
-					match, ok, err := b.evaluateSpendablePsbtOrigin(
-						ctx, idx, origin.Bip32Path, origin.XOnlyPubKey,
-						true, doubleTweak, tweak,
-					)
-					if err != nil {
-						return nil, err
-					}
-					if ok {
-						tweak = match.tweak
-						break
-					}
-				}
-			}
+			workingPacket.Inputs[idx].Bip32Derivation =
+				[]*psbt.Bip32Derivation{firstSegwitLocal}
 		}
 
 		if tweak != (wallet.KeyTweak{}) {
@@ -393,12 +493,31 @@ func (b *BtcWallet) SignPsbt(packet *psbt.Packet) ([]uint32, error) {
 		}
 	}
 
+	targetPacket := packet
+	if workingPacket != nil {
+		targetPacket = workingPacket
+	}
+
 	res, err := b.wallet.SignPsbt(ctx, &wallet.SignPsbtParams{
-		Packet:      packet,
+		Packet:      targetPacket,
 		InputTweaks: walletTweaks,
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	// Copy staged signatures onto packet only when signing ran on a lazy
+	// working copy.
+	if workingPacket != nil {
+		for _, signedIdx := range res.SignedInputs {
+			idx := int(signedIdx)
+			packet.Inputs[idx].PartialSigs =
+				workingPacket.Inputs[idx].PartialSigs
+			packet.Inputs[idx].TaprootKeySpendSig =
+				workingPacket.Inputs[idx].TaprootKeySpendSig
+			packet.Inputs[idx].TaprootScriptSpendSig =
+				workingPacket.Inputs[idx].TaprootScriptSpendSig
+		}
 	}
 
 	signedInputs := slices.Clone(res.SignedInputs)
