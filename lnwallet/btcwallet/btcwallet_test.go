@@ -8,13 +8,16 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btcd/wire/v2"
+	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wtxmgr"
+	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/lnmock"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/stretchr/testify/mock"
@@ -59,6 +62,19 @@ func (w *lockedOutpointWallet) LeaseOutputDeprecated(wtxmgr.LockID, wire.OutPoin
 	return time.Time{}, nil
 }
 
+// newGenesisMockChain adds the chain lifecycle expectations owned by
+// the regtest wallet fixtures to btcwallet's genesis mock.
+func newGenesisMockChain(t testing.TB) *bwmock.Chain {
+	t.Helper()
+
+	chainSrc := bwmock.NewGenesisChain(t, true)
+	chainSrc.On("Start", mock.Anything).Return(nil).Once()
+	chainSrc.On("Stop").Return().Once()
+	chainSrc.On("WaitForShutdown").Return().Once()
+
+	return chainSrc
+}
+
 // derivePrivKeyByBIP32PathForTest resolves path via BtcWallet.resolveBIP32Path
 // and derives the corresponding private key from the internal wallet for test
 // fixtures.
@@ -78,6 +94,34 @@ func derivePrivKeyByBIP32PathForTest(w *BtcWallet,
 	}
 
 	return privKey, nil
+}
+
+// newSQLiteUnitTestWallet creates and starts an unlocked unit-test BtcWallet
+// in t.TempDir() using MockChain for fast unit tests.
+func newSQLiteUnitTestWallet(t *testing.T) *BtcWallet {
+	t.Helper()
+
+	params := &chaincfg.RegressionNetParams
+	chainSrc := newGenesisMockChain(t)
+	loaderOpt := LoaderWithLocalWalletDB(t.TempDir(), false, time.Minute)
+	cfg := Config{
+		PrivatePass:   []byte("unit-test-pass"),
+		HdSeed:        seedBytes,
+		NetParams:     params,
+		CoinType:      params.HDCoinType,
+		ChainSource:   chainSrc,
+		LoaderOptions: []LoaderOption{loaderOpt},
+	}
+
+	w, err := New(cfg, blockcache.NewBlockCache(1024))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, w.Stop())
+	})
+
+	require.NoError(t, w.Start())
+
+	return w
 }
 
 // TestLeaseOutputRejectsInMemoryLock verifies that the legacy lease path
