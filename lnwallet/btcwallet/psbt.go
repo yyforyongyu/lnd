@@ -141,7 +141,7 @@ func (b *BtcWallet) FundPsbt(packet *psbt.Packet, minConfs int32,
 
 	// Let the wallet handle coin selection and/or fee estimation based on
 	// the partial TX information in the packet.
-	return b.wallet.FundPsbt(
+	return b.wallet.FundPsbtDeprecated(
 		packet, keyScope, minConfs, accountNum, feeSatPerKB,
 		strategy, opts...,
 	)
@@ -175,7 +175,10 @@ func (b *BtcWallet) SignPsbt(packet *psbt.Packet) ([]uint32, error) {
 	// there are inputs that we don't know how to sign, we won't return any
 	// error. So it's possible we're not the final signer.
 	tx := packet.UnsignedTx
-	prevOutputFetcher := wallet.PsbtPrevOutputFetcher(packet)
+	prevOutputFetcher, err := wallet.PsbtPrevOutputFetcher(packet)
+	if err != nil {
+		return nil, err
+	}
 	sigHashes := txscript.NewTxSigHashes(tx, prevOutputFetcher)
 	for idx := range tx.TxIn {
 		in := &packet.Inputs[idx]
@@ -604,7 +607,7 @@ func (b *BtcWallet) FinalizePsbt(packet *psbt.Packet, accountName string) error 
 		accountNum = account
 	}
 
-	return b.wallet.FinalizePsbt(keyScope, accountNum, packet)
+	return b.wallet.FinalizePsbtDeprecated(keyScope, accountNum, packet)
 }
 
 // DecorateInputs fetches the UTXO information of all inputs it can identify and
@@ -616,7 +619,7 @@ func (b *BtcWallet) FinalizePsbt(packet *psbt.Packet, accountName string) error 
 func (b *BtcWallet) DecorateInputs(packet *psbt.Packet,
 	failOnUnknown bool) error {
 
-	return b.wallet.DecorateInputs(packet, failOnUnknown)
+	return b.wallet.DecorateInputsDeprecated(packet, failOnUnknown)
 }
 
 // lookupFirstCustomAccount returns the first custom account found. In theory,

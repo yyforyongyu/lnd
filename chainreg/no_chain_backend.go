@@ -13,6 +13,7 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	graphdb "github.com/lightningnetwork/lnd/graph/db"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
@@ -128,6 +129,11 @@ type NoChainSource struct {
 	mu        sync.Mutex
 	notifChan chan interface{}
 
+	// The map owns each reader's cancellation callback. Track Stop
+	// separately so a fresh static source can enroll its first reader.
+	eventSubs    map[*noChainEventSub]func() bool
+	eventStopped bool
+
 	BestBlockTime time.Time
 
 	// GenesisHash is the genesis block hash of the active network. When
@@ -167,12 +173,22 @@ func (n *NoChainSource) Start(_ context.Context) error {
 
 	n.mu.Lock()
 	n.notifChan = ch
+	n.eventStopped = false
 	n.mu.Unlock()
 
 	return nil
 }
 
+// Stop retires the idle readers with the source-shutdown result.
 func (n *NoChainSource) Stop() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	n.eventStopped = true
+	for sub := range n.eventSubs {
+		n.retireEventSub(sub, nil)
+	}
+	n.eventSubs = nil
 }
 
 func (n *NoChainSource) WaitForShutdown() {
@@ -269,6 +285,143 @@ func (n *NoChainSource) Notifications() <-chan interface{} {
 	defer n.mu.Unlock()
 
 	return n.notifChan
+}
+
+// noChainEventSub keeps the delivery channels and terminal result for one
+// idle reader. Its source serializes retirement.
+type noChainEventSub struct {
+	source      *NoChainSource
+	blockEvents chan chain.Event
+	mempoolTxns chan *wtxmgr.TxRecord
+	done        chan struct{}
+	err         error
+}
+
+// Compile-time check that noChainEventSub satisfies chain.EventSubscription.
+var _ chain.EventSubscription = (*noChainEventSub)(nil)
+
+// BlockEvents returns the idle block-event channel.
+func (s *noChainEventSub) BlockEvents() <-chan chain.Event {
+	return s.blockEvents
+}
+
+// MempoolTxns returns the idle mempool-tx channel.
+func (s *noChainEventSub) MempoolTxns() <-chan *wtxmgr.TxRecord {
+	return s.mempoolTxns
+}
+
+// Done closes after retirement publishes the result and closes delivery.
+func (s *noChainEventSub) Done() <-chan struct{} {
+	return s.done
+}
+
+// Err reads the terminal result once Done publishes it to the reader.
+func (s *noChainEventSub) Err() error {
+	select {
+	case <-s.done:
+		return s.err
+	default:
+		return nil
+	}
+}
+
+// Cancel retires the reader with the caller-cancellation result.
+func (s *noChainEventSub) Cancel() {
+	s.source.mu.Lock()
+	defer s.source.mu.Unlock()
+
+	s.source.retireEventSub(s, context.Canceled)
+}
+
+// retireEventSub closes delivery before publishing Done so readers can
+// observe the first terminal result. The caller holds n.mu.
+func (n *NoChainSource) retireEventSub(sub *noChainEventSub, err error) {
+	select {
+	case <-sub.done:
+		return
+	default:
+	}
+
+	if stop := n.eventSubs[sub]; stop != nil {
+		stop()
+	}
+	delete(n.eventSubs, sub)
+
+	sub.err = err
+	close(sub.blockEvents)
+	close(sub.mempoolTxns)
+	close(sub.done)
+}
+
+// canRegisterWatch checks admission for a no-op watch on the static chain.
+func (s *noChainEventSub) canRegisterWatch(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Retirement publishes err before closing Done. The static source
+	// stores no watches, so observing Done is enough to admit a call.
+	select {
+	case <-s.done:
+		if s.err != nil {
+			return s.err
+		}
+
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+// WatchAddrs accepts live address watch registrations as a no-op.
+func (s *noChainEventSub) WatchAddrs(ctx context.Context,
+	_ []address.Address) error {
+
+	return s.canRegisterWatch(ctx)
+}
+
+// WatchOutputs accepts live outpoint watch registrations as a no-op.
+func (s *noChainEventSub) WatchOutputs(ctx context.Context,
+	_ []*wire.OutPoint) error {
+
+	return s.canRegisterWatch(ctx)
+}
+
+// SubscribeChainEvents enrolls an idle reader until cancellation or source
+// shutdown. The static tip supplies no live events.
+func (n *NoChainSource) SubscribeChainEvents(
+	ctx context.Context) chain.EventSubscription {
+
+	sub := &noChainEventSub{
+		source:      n,
+		blockEvents: make(chan chain.Event),
+		mempoolTxns: make(chan *wtxmgr.TxRecord),
+		done:        make(chan struct{}),
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	// Reject retired contexts and stopped sources before enrolling a
+	// callback that would otherwise have no live reader to own it.
+	err := ctx.Err()
+	if err != nil || n.eventStopped {
+		n.retireEventSub(sub, err)
+
+		return sub
+	}
+
+	if n.eventSubs == nil {
+		n.eventSubs = make(map[*noChainEventSub]func() bool)
+	}
+	n.eventSubs[sub] = context.AfterFunc(ctx, func() {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+
+		n.retireEventSub(sub, ctx.Err())
+	})
+
+	return sub
 }
 
 func (n *NoChainSource) BackEnd() string {
