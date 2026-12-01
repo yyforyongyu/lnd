@@ -2,6 +2,7 @@ package btcwallet
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -210,7 +211,15 @@ func (b *BtcWallet) SignPsbt(packet *psbt.Packet) ([]uint32, error) {
 		// it's a BIP49/84 key for normal on-chain funds or a key of the
 		// custom purpose 1017 key scope.
 		derivationInfo := in.Bip32Derivation[0]
-		privKey, err := b.deriveKeyByBIP32Path(derivationInfo.Bip32Path)
+		walletPath, err := b.resolveBIP32Path(derivationInfo.Bip32Path)
+		if err != nil {
+			log.Warnf("SignPsbt: Skipping input %d, error "+
+				"resolving signing path: %v", idx, err)
+			continue
+		}
+		privKey, err := b.derivePrivKeyByBIP32Path(
+			context.Background(), walletPath,
+		)
 		if err != nil {
 			log.Warnf("SignPsbt: Skipping input %d, error "+
 				"deriving signing key: %v", idx, err)
