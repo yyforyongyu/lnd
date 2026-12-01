@@ -1449,8 +1449,7 @@ func (b *BtcWallet) createTransaction(ctx context.Context,
 }
 
 // SendOutputs funds, signs, and broadcasts a Bitcoin transaction paying out to
-// the specified outputs. In the case the wallet has insufficient funds, or the
-// outputs are non-standard, a non-nil error will be returned.
+// the specified outputs.
 //
 // NOTE: This method requires the global coin selection lock to be held.
 //
@@ -1460,32 +1459,47 @@ func (b *BtcWallet) SendOutputs(inputs fn.Set[wire.OutPoint],
 	minConfs int32, label string,
 	strategy base.CoinSelectionStrategy) (*wire.MsgTx, error) {
 
-	// Convert our fee rate from sat/kw to sat/kb since it's required by
-	// SendOutputs.
-	feeSatPerKB := btcutil.Amount(feeRate.FeePerKVByte())
-
-	// Sanity check outputs.
 	if len(outputs) < 1 {
 		return nil, lnwallet.ErrNoOutputs
 	}
-
-	// Sanity check minConfs.
 	if minConfs < 0 {
 		return nil, lnwallet.ErrInvalidMinconf
 	}
 
-	// Use selected UTXOs if specified, otherwise default selection.
-	if len(inputs) != 0 {
-		return b.wallet.SendOutputsWithInput(
-			outputs, nil, defaultAccount, minConfs, feeSatPerKB,
-			strategy, label, inputs.ToSlice(),
-		)
+	// Validate each output against the default relay fee so dust outputs
+	// match CreateSimpleTx's sentinel error instead of failing coin
+	// selection or broadcast later.
+	for _, output := range outputs {
+		err := txrules.CheckOutput(output, txrules.DefaultRelayFeePerKb)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	return b.wallet.SendOutputs(
-		outputs, nil, defaultAccount, minConfs, feeSatPerKB,
-		strategy, label,
+	ctx := context.Background()
+	authoredTx, err := b.createTransaction(
+		ctx, inputs, outputs, feeRate, minConfs, label, strategy, false,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	// Watch-only wallets hold no private keys for local signing; return the
+	// funded unsigned tx with ErrTxUnsigned so RPCKeyRing can sign each
+	// input via the remote signer before broadcasting.
+	if b.wallet.IsWatchOnly() {
+		return authoredTx.Tx, base.ErrTxUnsigned
+	}
+
+	if err := b.signAuthoredTx(ctx, authoredTx); err != nil {
+		return nil, err
+	}
+
+	if err := b.wallet.Broadcast(ctx, authoredTx.Tx, label); err != nil {
+		return nil, mapRpcclientError(err)
+	}
+
+	return authoredTx.Tx, nil
 }
 
 // CreateSimpleTx creates a Bitcoin transaction paying to the specified
