@@ -3,6 +3,7 @@ package walletunlocker
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
+	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/lightningnetwork/lnd/aezeed"
 	"github.com/lightningnetwork/lnd/chanbackup"
 	"github.com/lightningnetwork/lnd/keychain"
@@ -50,6 +52,13 @@ type WalletUnlockParams struct {
 	// later when lnd actually uses it). Because unlocking involves scrypt
 	// which is resource intensive, we want to avoid doing it twice.
 	Wallet *wallet.Wallet
+
+	// Manager is the active wallet.Manager owning Wallet.
+	Manager *wallet.Manager
+
+	// ResetWalletTransactions indicates that startup must rewind wallet
+	// sync state back to the wallet birthday block after initial sync.
+	ResetWalletTransactions bool
 
 	// ChansToRestore a set of static channel backups that should be
 	// restored before the main server instance starts up.
@@ -164,6 +173,13 @@ type WalletUnlockMsg struct {
 	// resource intensive, we want to avoid doing it twice.
 	Wallet *wallet.Wallet
 
+	// Manager is the active wallet.Manager owning Wallet.
+	Manager *wallet.Manager
+
+	// ResetWalletTransactions indicates that startup must rewind wallet
+	// sync state back to the wallet birthday block after initial sync.
+	ResetWalletTransactions bool
+
 	// ChanBackups a set of static channel backups that should be received
 	// after the wallet has been unlocked.
 	ChanBackups ChannelsToRecover
@@ -209,9 +225,6 @@ type UnlockerService struct {
 	// reset on unlock to force a full chain rescan.
 	resetWalletTransactions bool
 
-	// LoaderOpts holds the functional options for the wallet loader.
-	loaderOpts []btcwallet.LoaderOption
-
 	// mgrCfg holds the resolved wallet.ManagerConfig injected by startup or
 	// tests.
 	mgrCfg *wallet.ManagerConfig
@@ -227,8 +240,7 @@ type UnlockerService struct {
 
 // New creates and returns a new UnlockerService.
 func New(params *chaincfg.Params, macaroonFiles []string,
-	resetWalletTransactions bool,
-	loaderOpts []btcwallet.LoaderOption) *UnlockerService {
+	resetWalletTransactions bool) *UnlockerService {
 
 	return &UnlockerService{
 		InitMsgs:   make(chan *WalletInitMsg, 1),
@@ -240,14 +252,16 @@ func New(params *chaincfg.Params, macaroonFiles []string,
 		netParams:               params,
 		macaroonFiles:           macaroonFiles,
 		resetWalletTransactions: resetWalletTransactions,
-		loaderOpts:              loaderOpts,
 	}
 }
 
-// SetLoaderOpts can be used to inject wallet loader options after the unlocker
-// service has been hooked to the main RPC server.
-func (u *UnlockerService) SetLoaderOpts(loaderOpts []btcwallet.LoaderOption) {
-	u.loaderOpts = loaderOpts
+// SetManagerConfig injects the resolved wallet.ManagerConfig used by managed
+// wallet discovery, creation, and unlock operations.
+func (u *UnlockerService) SetManagerConfig(mgrCfg wallet.ManagerConfig) {
+	u.mtx.Lock()
+	defer u.mtx.Unlock()
+
+	u.mgrCfg = &mgrCfg
 }
 
 // SetMacaroonDB can be used to inject the macaroon database after the unlocker
@@ -256,22 +270,84 @@ func (u *UnlockerService) SetMacaroonDB(macaroonDB kvdb.Backend) {
 	u.macaroonDB = macaroonDB
 }
 
-func (u *UnlockerService) newLoader(recoveryWindow uint32) (*wallet.Loader,
-	error) {
+// resolveManagerConfig returns a copy of the injected wallet.ManagerConfig
+// populated with the active chain parameters, optional recovery window, and
+// legacy KVDB public passphrase.
+func (u *UnlockerService) resolveManagerConfig(recoveryWindow uint32,
+	pubPass []byte) (wallet.ManagerConfig, error) {
 
-	return btcwallet.NewWalletLoader(
-		u.netParams, recoveryWindow, u.loaderOpts...,
-	)
+	if u.mgrCfg == nil {
+		return wallet.ManagerConfig{}, errors.New(
+			"wallet manager config is not configured",
+		)
+	}
+
+	cfg := *u.mgrCfg
+	if cfg.ChainParams.Name == "" && u.netParams != nil {
+		cfg.ChainParams = *u.netParams
+	}
+	if recoveryWindow > 0 {
+		cfg.RecoveryWindow = recoveryWindow
+	}
+	if cfg.Backend == wallet.DBBackendKVDB && len(pubPass) > 0 {
+		cfg.KVDBPubPassphrase = pubPass
+	}
+
+	return cfg, nil
 }
 
-// WalletExists returns whether a wallet exists on the file path the
-// UnlockerService is using.
-func (u *UnlockerService) WalletExists() (bool, error) {
-	loader, err := u.newLoader(0)
+// stopManagerFunc returns an idempotent unload closure for a started Manager.
+func stopManagerFunc(mgr *wallet.Manager) func() error {
+	return func() error {
+		err := mgr.Stop()
+		if errors.Is(err, wallet.ErrManagerStopped) {
+			return nil
+		}
+
+		return err
+	}
+}
+
+// walletExistsLocked checks wallet existence while u.mtx is held.
+func (u *UnlockerService) walletExistsLocked(ctx context.Context) (bool,
+	error) {
+
+	cfg, err := u.resolveManagerConfig(0, nil)
 	if err != nil {
 		return false, err
 	}
-	return loader.WalletExists()
+	if cfg.OpenKVDB == nil {
+		return false, nil
+	}
+
+	db, err := cfg.OpenKVDB(ctx)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+
+		return false, err
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	exists := false
+	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+		exists = tx.ReadBucket(waddrmgr.NamespaceKey) != nil
+		return nil
+	})
+
+	return exists, err
+}
+
+// WalletExists returns whether a wallet exists on the configured storage
+// backend.
+func (u *UnlockerService) WalletExists() (bool, error) {
+	u.mtx.Lock()
+	defer u.mtx.Unlock()
+
+	return u.walletExistsLocked(context.Background())
 }
 
 // GenSeed is the first method that should be used to instantiate a new lnd
@@ -287,12 +363,7 @@ func (u *UnlockerService) GenSeed(_ context.Context,
 
 	// Before we start, we'll ensure that the wallet hasn't already created
 	// so we don't show a *new* seed to the user if one already exists.
-	loader, err := u.newLoader(0)
-	if err != nil {
-		return nil, err
-	}
-
-	walletExists, err := loader.WalletExists()
+	walletExists, err := u.WalletExists()
 	if err != nil {
 		return nil, err
 	}
@@ -426,14 +497,9 @@ func (u *UnlockerService) InitWallet(ctx context.Context,
 		)
 	}
 
-	// We'll then open up the directory that will be used to store the
-	// wallet's files so we can check if the wallet already exists.
-	loader, err := u.newLoader(uint32(recoveryWindow))
-	if err != nil {
-		return nil, err
-	}
-
-	walletExists, err := loader.WalletExists()
+	// Check whether a wallet already exists before accepting initialization
+	// parameters.
+	walletExists, err := u.WalletExists()
 	if err != nil {
 		return nil, err
 	}
@@ -580,6 +646,21 @@ func (u *UnlockerService) InitWallet(ctx context.Context,
 			initMsg.WatchOnlyAccounts[scopedIndex] = acctKey
 		}
 
+		// An empty fingerprint is omitted. A supplied BIP32 master key
+		// fingerprint is four bytes in network byte order.
+		const masterFingerprintSize = 4
+		switch len(in.WatchOnly.MasterKeyFingerprint) {
+		case 0:
+		case masterFingerprintSize:
+			initMsg.WatchOnlyMasterFingerprint =
+				binary.BigEndian.Uint32(
+					in.WatchOnly.MasterKeyFingerprint,
+				)
+		default:
+			return nil, errors.New("master key fingerprint must " +
+				"be exactly 4 bytes")
+		}
+
 		// When importing a wallet from its extended public keys we
 		// don't know the birthday as that information is not encoded in
 		// that format. We therefore must set an arbitrary date to start
@@ -628,356 +709,6 @@ func (u *UnlockerService) InitWallet(ctx context.Context,
 
 	case <-ctx.Done():
 		return nil, ErrUnlockTimeout
-	}
-}
-
-// LoadAndUnlock creates a loader for the wallet and tries to unlock the wallet
-// with the given password and recovery window. If the drop wallet transactions
-// flag is set, the history state drop is performed before unlocking the wallet
-// yet again.
-func (u *UnlockerService) LoadAndUnlock(password []byte,
-	recoveryWindow uint32) (*wallet.Wallet, func() error, error) {
-
-	loader, err := u.newLoader(recoveryWindow)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	// Check if wallet already exists.
-	walletExists, err := loader.WalletExists()
-	if err != nil {
-		return nil, nil, err
-	}
-
-	if !walletExists {
-		// Cannot unlock a wallet that does not exist!
-		return nil, nil, fmt.Errorf("wallet not found")
-	}
-
-	// Try opening the existing wallet with the provided password.
-	unlockedWallet, err := loader.OpenExistingWallet(password, false)
-	if err != nil {
-		// Could not open wallet, most likely this means that provided
-		// password was incorrect.
-		return nil, nil, err
-	}
-
-	// The user requested to drop their whole wallet transaction state to
-	// force a full chain rescan for wallet addresses. Dropping the state
-	// only properly takes effect after opening the wallet. That's why we
-	// start, drop, stop and start again.
-	if u.resetWalletTransactions {
-		dropErr := wallet.DropTransactionHistory(
-			unlockedWallet.Database(), true,
-		)
-
-		// Even if dropping the history fails, we'll want to unload the
-		// wallet. If unloading fails, that error is probably more
-		// important to be returned to the user anyway.
-		if err := loader.UnloadWallet(); err != nil {
-			return nil, nil, fmt.Errorf("could not unload "+
-				"wallet (tx history drop err: %v): %v", dropErr,
-				err)
-		}
-
-		// If dropping failed but unloading didn't, we'll still abort
-		// and inform the user.
-		if dropErr != nil {
-			return nil, nil, dropErr
-		}
-
-		// All looks good, let's now open the wallet again. The loader
-		// was unloaded and might have removed its remote DB connection,
-		// so let's re-create it as well.
-		loader, err = u.newLoader(recoveryWindow)
-		if err != nil {
-			return nil, nil, err
-		}
-		unlockedWallet, err = loader.OpenExistingWallet(password, false)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
-
-	return unlockedWallet, loader.UnloadWallet, nil
-}
-
-// UnlockWallet sends the password provided by the incoming UnlockWalletRequest
-// over the UnlockMsgs channel in case it successfully decrypts an existing
-// wallet found in the chain's wallet database directory.
-func (u *UnlockerService) UnlockWallet(ctx context.Context,
-	in *lnrpc.UnlockWalletRequest) (*lnrpc.UnlockWalletResponse, error) {
-
-	password := in.WalletPassword
-	recoveryWindow := uint32(in.RecoveryWindow)
-
-	unlockedWallet, unloadFn, err := u.LoadAndUnlock(
-		password, recoveryWindow,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	// We successfully opened the wallet and pass the instance back to
-	// avoid it needing to be unlocked again.
-	walletUnlockMsg := &WalletUnlockMsg{
-		Passphrase:     password,
-		RecoveryWindow: recoveryWindow,
-		Wallet:         unlockedWallet,
-		UnloadWallet:   unloadFn,
-		StatelessInit:  in.StatelessInit,
-	}
-
-	// Before we return the unlock payload, we'll check if we can extract
-	// any channel backups to pass up to the higher level sub-system.
-	chansToRestore := extractChanBackups(in.ChannelBackups)
-	if chansToRestore != nil {
-		walletUnlockMsg.ChanBackups = *chansToRestore
-	}
-
-	// At this point we were able to open the existing wallet with the
-	// provided password. We send the password over the UnlockMsgs
-	// channel, such that it can be used by lnd to open the wallet.
-	select {
-	case u.UnlockMsgs <- walletUnlockMsg:
-		// We need to read from the channel to let the daemon continue
-		// its work. But we don't need the returned macaroon for this
-		// operation, so we read it but then discard it.
-		select {
-		case <-u.MacResponseChan:
-			return &lnrpc.UnlockWalletResponse{}, nil
-
-		case <-ctx.Done():
-			return nil, ErrUnlockTimeout
-		}
-
-	case <-ctx.Done():
-		return nil, ErrUnlockTimeout
-	}
-}
-
-// ChangePassword changes the password of the wallet and sends the new password
-// across the UnlockPasswords channel to automatically unlock the wallet if
-// successful.
-func (u *UnlockerService) ChangePassword(ctx context.Context,
-	in *lnrpc.ChangePasswordRequest) (*lnrpc.ChangePasswordResponse, error) {
-
-	loader, err := u.newLoader(0)
-	if err != nil {
-		return nil, err
-	}
-
-	// First, we'll make sure the wallet exists for the specific chain and
-	// network.
-	walletExists, err := loader.WalletExists()
-	if err != nil {
-		return nil, err
-	}
-
-	if !walletExists {
-		return nil, errors.New("wallet not found")
-	}
-
-	publicPw := in.CurrentPassword
-	privatePw := in.CurrentPassword
-
-	// If the current password is blank, we'll assume the user is coming
-	// from a --noseedbackup state, so we'll use the default passwords.
-	if len(in.CurrentPassword) == 0 {
-		publicPw = lnwallet.DefaultPublicPassphrase
-		privatePw = lnwallet.DefaultPrivatePassphrase
-	}
-
-	// Make sure the new password meets our constraints.
-	if err := ValidatePassword(in.NewPassword); err != nil {
-		return nil, err
-	}
-
-	// Load the existing wallet in order to proceed with the password change.
-	w, err := loader.OpenExistingWallet(publicPw, false)
-	if err != nil {
-		return nil, err
-	}
-
-	// Now that we've opened the wallet, we need to close it in case of an
-	// error. But not if we succeed, then the caller must close it.
-	orderlyReturn := false
-	defer func() {
-		if !orderlyReturn {
-			_ = loader.UnloadWallet()
-		}
-	}()
-
-	// Before we actually change the password, we need to check if all flags
-	// were set correctly. The content of the previously generated macaroon
-	// files will become invalid after we generate a new root key. So we try
-	// to delete them here and they will be recreated during normal startup
-	// later. If they are missing, this is only an error if the
-	// stateless_init flag was not set.
-	if in.NewMacaroonRootKey || in.StatelessInit {
-		for _, file := range u.macaroonFiles {
-			err := os.Remove(file)
-			if err != nil && !in.StatelessInit {
-				return nil, fmt.Errorf("could not remove "+
-					"macaroon file: %v. if the wallet "+
-					"was initialized stateless please "+
-					"add the --stateless_init "+
-					"flag", err)
-			}
-		}
-	}
-
-	// Attempt to change both the public and private passphrases for the
-	// wallet. This will be done atomically in order to prevent one
-	// passphrase change from being successful and not the other.
-	err = w.ChangePassphrases(
-		publicPw, in.NewPassword, privatePw, in.NewPassword,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("unable to change wallet passphrase: "+
-			"%v", err)
-	}
-
-	// The next step is to load the macaroon database, change the password
-	// then close it again.
-	// Attempt to open the macaroon DB, unlock it and then change
-	// the passphrase.
-	rootKeyStore, err := macaroons.NewRootKeyStorage(u.macaroonDB)
-	if err != nil {
-		return nil, err
-	}
-	macaroonService, err := macaroons.NewService(
-		rootKeyStore, "lnd", in.StatelessInit,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	err = macaroonService.CreateUnlock(&privatePw)
-	if err != nil {
-		closeErr := macaroonService.Close()
-		if closeErr != nil {
-			return nil, fmt.Errorf("could not create unlock: %v "+
-				"--> follow-up error when closing: %v", err,
-				closeErr)
-		}
-		return nil, err
-	}
-	err = macaroonService.ChangePassword(privatePw, in.NewPassword)
-	if err != nil {
-		closeErr := macaroonService.Close()
-		if closeErr != nil {
-			return nil, fmt.Errorf("could not change password: %v "+
-				"--> follow-up error when closing: %v", err,
-				closeErr)
-		}
-		return nil, err
-	}
-
-	// If requested by the user, attempt to replace the existing
-	// macaroon root key with a new one.
-	if in.NewMacaroonRootKey {
-		err = macaroonService.GenerateNewRootKey()
-		if err != nil {
-			closeErr := macaroonService.Close()
-			if closeErr != nil {
-				return nil, fmt.Errorf("could not generate "+
-					"new root key: %v --> follow-up error "+
-					"when closing: %v", err, closeErr)
-			}
-			return nil, err
-		}
-	}
-
-	err = macaroonService.Close()
-	if err != nil {
-		return nil, fmt.Errorf("could not close macaroon service: %w",
-			err)
-	}
-
-	// Finally, send the new password across the UnlockPasswords channel to
-	// automatically unlock the wallet.
-	walletUnlockMsg := &WalletUnlockMsg{
-		Passphrase:    in.NewPassword,
-		Wallet:        w,
-		StatelessInit: in.StatelessInit,
-		UnloadWallet:  loader.UnloadWallet,
-	}
-	select {
-	case u.UnlockMsgs <- walletUnlockMsg:
-		// We need to read from the channel to let the daemon continue
-		// its work and to get the admin macaroon. Once the response
-		// arrives, we directly forward it to the client.
-		orderlyReturn = true
-		select {
-		case adminMac := <-u.MacResponseChan:
-			return &lnrpc.ChangePasswordResponse{
-				AdminMacaroon: adminMac,
-			}, nil
-
-		case <-ctx.Done():
-			return nil, ErrUnlockTimeout
-		}
-
-	case <-ctx.Done():
-		return nil, ErrUnlockTimeout
-	}
-}
-
-// ValidatePassword assures the password meets all of our constraints.
-func ValidatePassword(password []byte) error {
-	// Passwords should have a length of at least 8 characters.
-	if len(password) < 8 {
-		return errors.New("password must have at least 8 characters")
-	}
-
-	return nil
-}
-
-// SetManagerConfig injects the resolved wallet.ManagerConfig used by managed
-// wallet discovery, creation, and unlock operations.
-func (u *UnlockerService) SetManagerConfig(mgrCfg wallet.ManagerConfig) {
-	u.mtx.Lock()
-	defer u.mtx.Unlock()
-
-	u.mgrCfg = &mgrCfg
-}
-
-// resolveManagerConfig returns a copy of the injected wallet.ManagerConfig
-// populated with the active chain parameters, optional recovery window, and
-// legacy KVDB public passphrase.
-func (u *UnlockerService) resolveManagerConfig(recoveryWindow uint32,
-	pubPass []byte) (wallet.ManagerConfig, error) {
-
-	if u.mgrCfg == nil {
-		return wallet.ManagerConfig{}, errors.New(
-			"wallet manager config is not configured",
-		)
-	}
-
-	cfg := *u.mgrCfg
-	if cfg.ChainParams.Name == "" && u.netParams != nil {
-		cfg.ChainParams = *u.netParams
-	}
-	if recoveryWindow > 0 {
-		cfg.RecoveryWindow = recoveryWindow
-	}
-	if cfg.Backend == wallet.DBBackendKVDB && len(pubPass) > 0 {
-		cfg.KVDBPubPassphrase = pubPass
-	}
-
-	return cfg, nil
-}
-
-// stopManagerFunc returns an idempotent unload closure for a started Manager.
-func stopManagerFunc(mgr *wallet.Manager) func() error {
-	return func() error {
-		err := mgr.Stop()
-		if errors.Is(err, wallet.ErrManagerStopped) {
-			return nil
-		}
-
-		return err
 	}
 }
 
@@ -1193,4 +924,339 @@ func (u *UnlockerService) CreateInitializedWallet(ctx context.Context,
 	}
 
 	return mgr, newWallet, birthday, stopManagerFunc(mgr), nil
+}
+
+// LoadAndUnlockManaged opens an existing wallet using the supplied public and
+// private passphrases and returns the owning Manager, unlocked Wallet, whether
+// startup must run a birthday rewind, and an idempotent unload function.
+func (u *UnlockerService) LoadAndUnlockManaged(publicPw, privatePw []byte,
+	recoveryWindow uint32) (*wallet.Manager, *wallet.Wallet, bool,
+	func() error, error) {
+
+	u.mtx.Lock()
+	defer u.mtx.Unlock()
+
+	ctx := context.Background()
+
+	exists, err := u.walletExistsLocked(ctx)
+	if err != nil {
+		return nil, nil, false, nil, err
+	}
+	if !exists {
+		return nil, nil, false, nil, fmt.Errorf("wallet not found")
+	}
+
+	cfg, err := u.resolveManagerConfig(recoveryWindow, publicPw)
+	if err != nil {
+		return nil, nil, false, nil, err
+	}
+
+	mgr, w, err := openAndUnlockWallet(ctx, cfg, privatePw)
+	if err != nil {
+		return nil, nil, false, nil, err
+	}
+
+	rewind := u.resetWalletTransactions || cfg.RecoveryWindow > 0
+
+	return mgr, w, rewind, stopManagerFunc(mgr), nil
+}
+
+// openAndUnlockWallet starts the request's Manager, checks for a wallet, and
+// unlocks it with password.
+func openAndUnlockWallet(ctx context.Context, cfg wallet.ManagerConfig,
+	password []byte) (*wallet.Manager, *wallet.Wallet, error) {
+
+	mgr, err := wallet.NewManager(ctx, cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	wallets, err := mgr.Start(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(wallets) == 0 {
+		_ = mgr.Stop()
+
+		return nil, nil, fmt.Errorf("wallet not found")
+	}
+
+	w := wallets[0]
+	if !w.IsWatchOnly() {
+		err = w.Unlock(ctx, wallet.UnlockRequest{
+			Passphrase: password,
+			Timeout:    -1,
+		})
+		if err != nil {
+			_ = mgr.Stop()
+
+			return nil, nil, err
+		}
+	}
+
+	return mgr, w, nil
+}
+
+// UnlockWallet sends the password provided by the incoming UnlockWalletRequest
+// over the UnlockMsgs channel in case it successfully decrypts an existing
+// wallet found in the chain's wallet database directory.
+func (u *UnlockerService) UnlockWallet(ctx context.Context,
+	in *lnrpc.UnlockWalletRequest) (*lnrpc.UnlockWalletResponse, error) {
+
+	password := in.WalletPassword
+	recoveryWindow := uint32(in.RecoveryWindow)
+
+	mgr, unlockedWallet, resetTxns, unloadFn, err := u.LoadAndUnlockManaged(
+		password, password, recoveryWindow,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	// We successfully opened the wallet and pass the instance back to
+	// avoid it needing to be unlocked again.
+	walletUnlockMsg := &WalletUnlockMsg{
+		Passphrase:              password,
+		RecoveryWindow:          recoveryWindow,
+		Wallet:                  unlockedWallet,
+		Manager:                 mgr,
+		ResetWalletTransactions: resetTxns,
+		UnloadWallet:            unloadFn,
+		StatelessInit:           in.StatelessInit,
+	}
+
+	// Before we return the unlock payload, we'll check if we can extract
+	// any channel backups to pass up to the higher level sub-system.
+	chansToRestore := extractChanBackups(in.ChannelBackups)
+	if chansToRestore != nil {
+		walletUnlockMsg.ChanBackups = *chansToRestore
+	}
+
+	// At this point we were able to open the existing wallet with the
+	// provided password. We send the password over the UnlockMsgs
+	// channel, such that it can be used by lnd to open the wallet.
+	select {
+	case u.UnlockMsgs <- walletUnlockMsg:
+		// We need to read from the channel to let the daemon continue
+		// its work. But we don't need the returned macaroon for this
+		// operation, so we read it but then discard it.
+		select {
+		case <-u.MacResponseChan:
+			return &lnrpc.UnlockWalletResponse{}, nil
+
+		case <-ctx.Done():
+			return nil, ErrUnlockTimeout
+		}
+
+	case <-ctx.Done():
+		return nil, ErrUnlockTimeout
+	}
+}
+
+// ChangePassword changes the password of the wallet and sends the new password
+// across the UnlockPasswords channel to automatically unlock the wallet if
+// successful.
+func (u *UnlockerService) ChangePassword(ctx context.Context,
+	in *lnrpc.ChangePasswordRequest) (*lnrpc.ChangePasswordResponse, error) {
+
+	u.mtx.Lock()
+	exists, err := u.walletExistsLocked(ctx)
+	if err != nil {
+		u.mtx.Unlock()
+		return nil, err
+	}
+	if !exists {
+		u.mtx.Unlock()
+		return nil, errors.New("wallet not found")
+	}
+
+	publicPw := in.CurrentPassword
+	privatePw := in.CurrentPassword
+
+	// If the current password is blank, we'll assume the user is coming
+	// from a --noseedbackup state, so we'll use the default passwords.
+	if len(in.CurrentPassword) == 0 {
+		publicPw = lnwallet.DefaultPublicPassphrase
+		privatePw = lnwallet.DefaultPrivatePassphrase
+	}
+
+	// Make sure the new password meets our constraints.
+	if err := ValidatePassword(in.NewPassword); err != nil {
+		u.mtx.Unlock()
+		return nil, err
+	}
+
+	cfg, err := u.resolveManagerConfig(0, publicPw)
+	if err != nil {
+		u.mtx.Unlock()
+		return nil, err
+	}
+
+	mgr, err := wallet.NewManager(ctx, cfg)
+	if err != nil {
+		u.mtx.Unlock()
+		return nil, err
+	}
+	wallets, err := mgr.Start(ctx)
+	if err != nil {
+		u.mtx.Unlock()
+		return nil, err
+	}
+	if len(wallets) == 0 {
+		_ = mgr.Stop()
+		u.mtx.Unlock()
+		return nil, errors.New("wallet not found")
+	}
+	w := wallets[0]
+	unloadFn := stopManagerFunc(mgr)
+	u.mtx.Unlock()
+
+	orderlyReturn := false
+	defer func() {
+		if !orderlyReturn {
+			_ = unloadFn()
+		}
+	}()
+
+	// Verify the current passphrase via Unlock before removing macaroon
+	// files on disk. Watch-only KVDB wallets validate publicPw during
+	// Manager.Start above.
+	if !w.IsWatchOnly() {
+		err = w.Unlock(ctx, wallet.UnlockRequest{
+			Passphrase: privatePw,
+			Timeout:    -1,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Before we actually change the password, we need to check if all flags
+	// were set correctly. The content of the previously generated macaroon
+	// files will become invalid after we generate a new root key. So we try
+	// to delete them here and they will be recreated during normal startup
+	// later. If they are missing, this is only an error if the
+	// stateless_init flag was not set.
+	if in.NewMacaroonRootKey || in.StatelessInit {
+		for _, file := range u.macaroonFiles {
+			err := os.Remove(file)
+			if err != nil && !in.StatelessInit {
+				return nil, fmt.Errorf("could not remove "+
+					"macaroon file: %v. if the wallet "+
+					"was initialized stateless please "+
+					"add the --stateless_init "+
+					"flag", err)
+			}
+		}
+	}
+
+	changeReq := wallet.ChangePassphraseRequest{
+		ChangePrivate: !w.IsWatchOnly(),
+		PrivateOld:    privatePw,
+		PrivateNew:    in.NewPassword,
+		ChangePublic:  true,
+		PublicOld:     publicPw,
+		PublicNew:     in.NewPassword,
+	}
+
+	err = w.ChangePassphrase(ctx, changeReq)
+	if err != nil {
+		return nil, fmt.Errorf("unable to change wallet passphrase: "+
+			"%v", err)
+	}
+
+	// The next step is to load the macaroon database, change the password
+	// then close it again.
+	rootKeyStore, err := macaroons.NewRootKeyStorage(u.macaroonDB)
+	if err != nil {
+		return nil, err
+	}
+	macaroonService, err := macaroons.NewService(
+		rootKeyStore, "lnd", in.StatelessInit,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	err = macaroonService.CreateUnlock(&privatePw)
+	if err != nil {
+		closeErr := macaroonService.Close()
+		if closeErr != nil {
+			return nil, fmt.Errorf("could not create unlock: %v "+
+				"--> follow-up error when closing: %v", err,
+				closeErr)
+		}
+		return nil, err
+	}
+	err = macaroonService.ChangePassword(privatePw, in.NewPassword)
+	if err != nil {
+		closeErr := macaroonService.Close()
+		if closeErr != nil {
+			return nil, fmt.Errorf("could not change password: %v "+
+				"--> follow-up error when closing: %v", err,
+				closeErr)
+		}
+		return nil, err
+	}
+
+	// If requested by the user, attempt to replace the existing
+	// macaroon root key with a new one.
+	if in.NewMacaroonRootKey {
+		err = macaroonService.GenerateNewRootKey()
+		if err != nil {
+			closeErr := macaroonService.Close()
+			if closeErr != nil {
+				return nil, fmt.Errorf("could not generate "+
+					"new root key: %v --> follow-up error "+
+					"when closing: %v", err, closeErr)
+			}
+			return nil, err
+		}
+	}
+
+	err = macaroonService.Close()
+	if err != nil {
+		return nil, fmt.Errorf("could not close macaroon service: %w",
+			err)
+	}
+
+	// Finally, send the new password across the UnlockMsgs channel to
+	// automatically unlock the wallet.
+	walletUnlockMsg := &WalletUnlockMsg{
+		Passphrase:              in.NewPassword,
+		Wallet:                  w,
+		Manager:                 mgr,
+		ResetWalletTransactions: u.resetWalletTransactions,
+		StatelessInit:           in.StatelessInit,
+		UnloadWallet:            unloadFn,
+	}
+	select {
+	case u.UnlockMsgs <- walletUnlockMsg:
+		// We need to read from the channel to let the daemon continue
+		// its work and to get the admin macaroon. Once the response
+		// arrives, we directly forward it to the client.
+		orderlyReturn = true
+		select {
+		case adminMac := <-u.MacResponseChan:
+			return &lnrpc.ChangePasswordResponse{
+				AdminMacaroon: adminMac,
+			}, nil
+
+		case <-ctx.Done():
+			return nil, ErrUnlockTimeout
+		}
+
+	case <-ctx.Done():
+		return nil, ErrUnlockTimeout
+	}
+}
+
+// ValidatePassword assures the password meets all of our constraints.
+func ValidatePassword(password []byte) error {
+	// Passwords should have a length of at least 8 characters.
+	if len(password) < 8 {
+		return errors.New("password must have at least 8 characters")
+	}
+
+	return nil
 }
