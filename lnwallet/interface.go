@@ -276,11 +276,10 @@ type WalletController interface {
 	// pkScript and constructs the derivation info and returns it.
 	FetchDerivationInfo(pkScript []byte) (*psbt.Bip32Derivation, error)
 
-	// ScriptForOutput returns the address, witness program and redeem
-	// script for a given UTXO. An error is returned if the UTXO does not
-	// belong to our wallet or it is not a managed pubKey address.
-	ScriptForOutput(output *wire.TxOut) (waddrmgr.ManagedPubKeyAddress,
-		[]byte, []byte, error)
+	// ScriptForOutput returns the wallet metadata and spending scripts for
+	// a given UTXO. An error is returned if the UTXO does not belong to our
+	// wallet or it is not a managed pubKey address.
+	ScriptForOutput(output *wire.TxOut) (*base.OutputScriptInfo, error)
 
 	// ConfirmedBalance returns the sum of all the wallet's unspent outputs
 	// that have at least confs confirmations. If confs is set to zero,

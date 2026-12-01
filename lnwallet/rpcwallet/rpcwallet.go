@@ -617,17 +617,17 @@ func (r *RPCKeyRing) SignOutputRaw(tx *wire.MsgTx,
 func (r *RPCKeyRing) ComputeInputScript(tx *wire.MsgTx,
 	signDesc *input.SignDescriptor) (*input.Script, error) {
 
-	addr, witnessProgram, sigScript, err := r.WalletController.ScriptForOutput(
+	scriptInfo, err := r.WalletController.ScriptForOutput(
 		signDesc.Output,
 	)
 	if err != nil {
 		return nil, err
 	}
-	signDesc.WitnessScript = witnessProgram
+	signDesc.WitnessScript = scriptInfo.WitnessProgram
 
 	// If this is a p2tr address, then it must be a BIP0086 key spend if we
 	// are coming through this path (instead of SignOutputRaw).
-	switch addr.AddrType() {
+	switch scriptInfo.AddrType {
 	case waddrmgr.TaprootPubKey:
 		signDesc.SignMethod = input.TaprootKeySpendBIP0086SignMethod
 		signDesc.WitnessScript = nil
@@ -656,7 +656,7 @@ func (r *RPCKeyRing) ComputeInputScript(tx *wire.MsgTx,
 
 	// Let's give the TX to the remote instance now, so it can sign the
 	// input.
-	sig, err := r.remoteSign(tx, signDesc, witnessProgram)
+	sig, err := r.remoteSign(tx, signDesc, scriptInfo.WitnessProgram)
 	if err != nil {
 		return nil, fmt.Errorf("error signing with remote instance: %w",
 			err)
@@ -668,9 +668,9 @@ func (r *RPCKeyRing) ComputeInputScript(tx *wire.MsgTx,
 	return &input.Script{
 		Witness: wire.TxWitness{
 			append(sig.Serialize(), byte(signDesc.HashType)),
-			addr.PubKey().SerializeCompressed(),
+			scriptInfo.PubKey.SerializeCompressed(),
 		},
-		SigScript: sigScript,
+		SigScript: scriptInfo.SigScript,
 	}, nil
 }
 
