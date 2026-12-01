@@ -1,6 +1,7 @@
 package btcwallet
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
@@ -31,19 +31,44 @@ import (
 func (b *BtcWallet) FetchOutpointInfo(prevOut *wire.OutPoint) (*lnwallet.Utxo,
 	error) {
 
-	prevTx, txOut, confirmations, err := b.wallet.FetchOutpointInfo(prevOut)
+	ctx := context.Background()
+
+	// Resolve wallet ownership and output metadata from the parent tx
+	// history rather than the unspent UTXO set so prevout lookups continue
+	// succeeding after an unconfirmed or confirmed spend.
+	detail, err := b.wallet.GetTx(ctx, prevOut.Hash)
+	if err != nil {
+		if errors.Is(err, base.ErrTxNotFound) {
+			return nil, base.ErrNotMine
+		}
+
+		return nil, err
+	}
+
+	var matched *base.Output
+	for i := range detail.Outputs {
+		if uint32(detail.Outputs[i].Index) == prevOut.Index {
+			matched = &detail.Outputs[i]
+			break
+		}
+	}
+	if matched == nil || !matched.IsOurs {
+		return nil, base.ErrNotMine
+	}
+
+	prevTx := wire.NewMsgTx(2)
+	err = prevTx.Deserialize(bytes.NewReader(detail.RawTx))
 	if err != nil {
 		return nil, err
 	}
 
-	// Then, we'll populate all of the information required by the struct.
-	addressType := witnessAddressType(txOut.PkScript)
+	addressType := witnessAddressType(matched.PkScript)
 
 	return &lnwallet.Utxo{
 		AddressType:   addressType,
-		Value:         btcutil.Amount(txOut.Value),
-		PkScript:      txOut.PkScript,
-		Confirmations: confirmations,
+		Value:         matched.Amount,
+		PkScript:      matched.PkScript,
+		Confirmations: int64(detail.Confirmations),
 		OutPoint:      *prevOut,
 		PrevTx:        prevTx,
 	}, nil
