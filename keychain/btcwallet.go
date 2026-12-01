@@ -2,7 +2,6 @@ package keychain
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 
@@ -10,7 +9,6 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/chainhash/v2"
-	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
 )
@@ -223,6 +221,27 @@ func (b *BtcWalletKeyRing) derivePubKey(ctx context.Context, keyFam KeyFamily,
 	return pubKey, err
 }
 
+// signDigest signs intent at keyLoc by numbered account lookup, creating the
+// purpose-1017 account on demand only if absent.
+func (b *BtcWalletKeyRing) signDigest(ctx context.Context, keyLoc KeyLocator,
+	intent *wallet.SignDigestIntent) (wallet.Signature, error) {
+
+	path := b.bip32Path(keyLoc)
+	sig, err := b.wallet.SignDigest(ctx, path, intent)
+	if IsAccountNotFoundErr(err) && !b.wallet.IsWatchOnly() {
+		ensureErr := EnsureLightningAccount(
+			ctx, b.wallet, b.chainKeyScope, uint32(keyLoc.Family),
+		)
+		if ensureErr != nil {
+			return nil, ensureErr
+		}
+
+		sig, err = b.wallet.SignDigest(ctx, path, intent)
+	}
+
+	return sig, err
+}
+
 // DeriveNextKey attempts to derive the *next* key within the key family
 // (account in BIP43) specified. This method should return the next external
 // child within this branch.
@@ -353,23 +372,26 @@ func (b *BtcWalletKeyRing) DerivePrivKey(keyDesc KeyDescriptor) (
 func (b *BtcWalletKeyRing) ECDH(keyDesc KeyDescriptor,
 	pub *btcec.PublicKey) ([32]byte, error) {
 
-	privKey, err := b.DerivePrivKey(keyDesc)
+	ctx := context.Background()
+	keyLoc, err := b.resolveKeyLocator(ctx, keyDesc)
 	if err != nil {
 		return [32]byte{}, err
 	}
 
-	var (
-		pubJacobian btcec.JacobianPoint
-		s           btcec.JacobianPoint
-	)
-	pub.AsJacobian(&pubJacobian)
+	path := b.bip32Path(keyLoc)
+	shared, err := b.wallet.ECDH(ctx, path, pub)
+	if IsAccountNotFoundErr(err) && !b.wallet.IsWatchOnly() {
+		ensureErr := EnsureLightningAccount(
+			ctx, b.wallet, b.chainKeyScope, uint32(keyLoc.Family),
+		)
+		if ensureErr != nil {
+			return [32]byte{}, ensureErr
+		}
 
-	btcec.ScalarMultNonConst(&privKey.Key, &pubJacobian, &s)
-	s.ToAffine()
-	sPubKey := btcec.NewPublicKey(&s.X, &s.Y)
-	h := sha256.Sum256(sPubKey.SerializeCompressed())
+		shared, err = b.wallet.ECDH(ctx, path, pub)
+	}
 
-	return h, nil
+	return shared, err
 }
 
 // SignMessage signs the given message, single or double SHA256 hashing it
@@ -379,12 +401,7 @@ func (b *BtcWalletKeyRing) ECDH(keyDesc KeyDescriptor,
 func (b *BtcWalletKeyRing) SignMessage(keyLoc KeyLocator,
 	msg []byte, doubleHash bool) (*ecdsa.Signature, error) {
 
-	privKey, err := b.DerivePrivKey(KeyDescriptor{
-		KeyLocator: keyLoc,
-	})
-	if err != nil {
-		return nil, err
-	}
+	ctx := context.Background()
 
 	var digest []byte
 	if doubleHash {
@@ -392,7 +409,21 @@ func (b *BtcWalletKeyRing) SignMessage(keyLoc KeyLocator,
 	} else {
 		digest = chainhash.HashB(msg)
 	}
-	return ecdsa.Sign(privKey, digest), nil
+
+	sig, err := b.signDigest(ctx, keyLoc, &wallet.SignDigestIntent{
+		Digest:  digest,
+		SigType: wallet.SigTypeECDSA,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	ecdsaSig, ok := sig.(wallet.ECDSASignature)
+	if !ok {
+		return nil, fmt.Errorf("unexpected signature type %T", sig)
+	}
+
+	return ecdsaSig.Signature, nil
 }
 
 // SignMessageCompact signs the given message, single or double SHA256 hashing
@@ -403,12 +434,7 @@ func (b *BtcWalletKeyRing) SignMessage(keyLoc KeyLocator,
 func (b *BtcWalletKeyRing) SignMessageCompact(keyLoc KeyLocator,
 	msg []byte, doubleHash bool) ([]byte, error) {
 
-	privKey, err := b.DerivePrivKey(KeyDescriptor{
-		KeyLocator: keyLoc,
-	})
-	if err != nil {
-		return nil, err
-	}
+	ctx := context.Background()
 
 	var digest []byte
 	if doubleHash {
@@ -417,7 +443,21 @@ func (b *BtcWalletKeyRing) SignMessageCompact(keyLoc KeyLocator,
 		digest = chainhash.HashB(msg)
 	}
 
-	return ecdsa.SignCompact(privKey, digest, true), nil
+	sig, err := b.signDigest(ctx, keyLoc, &wallet.SignDigestIntent{
+		Digest:     digest,
+		SigType:    wallet.SigTypeECDSA,
+		CompactSig: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	compactSig, ok := sig.(wallet.CompactSignature)
+	if !ok {
+		return nil, fmt.Errorf("unexpected signature type %T", sig)
+	}
+
+	return []byte(compactSig), nil
 }
 
 // SignMessageSchnorr uses the Schnorr signature algorithm to sign the given
@@ -430,25 +470,34 @@ func (b *BtcWalletKeyRing) SignMessageSchnorr(keyLoc KeyLocator,
 	msg []byte, doubleHash bool, taprootTweak []byte, mulTweak []byte,
 	tag []byte) (*schnorr.Signature, error) {
 
-	privKey, err := b.DerivePrivKey(KeyDescriptor{
-		KeyLocator: keyLoc,
-	})
-	if err != nil {
-		return nil, err
-	}
+	ctx := context.Background()
 
+	// Validate the slice length before converting to the vault's fixed
+	// scalar representation. The constructor validates the scalar range.
+	var keyTweak wallet.KeyTweak
 	if len(mulTweak) > 0 {
-		privKey, err = MulTweakPrivKey(privKey, mulTweak)
-		if err != nil {
-			return nil, err
+		if len(mulTweak) != 32 {
+			return nil, ErrInvalidMulTweak
 		}
+
+		mul, err := wallet.NewMulAddTweak(
+			[32]byte(mulTweak), [32]byte{},
+		)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"%w: %w", ErrInvalidMulTweak, err,
+			)
+		}
+		keyTweak = mul
 	}
 
+	// Normalize empty non-nil tweak slices to nil so BIP-341 tweaking is
+	// applied only when an explicit tweak was provided.
+	var tweak []byte
 	if len(taprootTweak) > 0 {
-		privKey = txscript.TweakTaprootPrivKey(*privKey, taprootTweak)
+		tweak = taprootTweak
 	}
 
-	// If a tag was provided, we need to take the tagged hash of the input.
 	var digest []byte
 	switch {
 	case len(tag) > 0:
@@ -459,5 +508,21 @@ func (b *BtcWalletKeyRing) SignMessageSchnorr(keyLoc KeyLocator,
 	default:
 		digest = chainhash.HashB(msg)
 	}
-	return schnorr.Sign(privKey, digest)
+
+	sig, err := b.signDigest(ctx, keyLoc, &wallet.SignDigestIntent{
+		Digest:       digest,
+		SigType:      wallet.SigTypeSchnorr,
+		TaprootTweak: tweak,
+		Tweak:        keyTweak,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	schnorrSig, ok := sig.(wallet.SchnorrSignature)
+	if !ok {
+		return nil, fmt.Errorf("unexpected signature type %T", sig)
+	}
+
+	return schnorrSig.Signature, nil
 }
