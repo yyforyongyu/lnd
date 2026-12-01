@@ -1,10 +1,12 @@
 package btcwallet
 
 import (
+	"context"
 	"math"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/rpcclient"
@@ -55,6 +57,27 @@ func (w *lockedOutpointWallet) LeaseOutputDeprecated(wtxmgr.LockID, wire.OutPoin
 
 	w.leaseCalled = true
 	return time.Time{}, nil
+}
+
+// derivePrivKeyByBIP32PathForTest resolves path via BtcWallet.resolveBIP32Path
+// and derives the corresponding private key from the internal wallet for test
+// fixtures.
+func derivePrivKeyByBIP32PathForTest(w *BtcWallet,
+	path []uint32) (*btcec.PrivateKey, error) {
+
+	ctx := context.Background()
+
+	walletPath, err := w.resolveBIP32Path(path)
+	if err != nil {
+		return nil, err
+	}
+
+	privKey, err := w.derivePrivKeyByBIP32Path(ctx, walletPath)
+	if err != nil {
+		return nil, err
+	}
+
+	return privKey, nil
 }
 
 // TestLeaseOutputRejectsInMemoryLock verifies that the legacy lease path

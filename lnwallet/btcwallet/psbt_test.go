@@ -279,7 +279,9 @@ func TestSignPsbt(t *testing.T) {
 	for _, tc := range testCases {
 
 		// This is the private key we're going to sign with.
-		privKey, err := w.deriveKeyByBIP32Path(tc.inputType.keyPath())
+		privKey, err := derivePrivKeyByBIP32PathForTest(
+			w, tc.inputType.keyPath(),
+		)
 		require.NoError(t, err)
 
 		txOut, witnessScript := tc.inputType.output(t, privKey)
