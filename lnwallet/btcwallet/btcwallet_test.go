@@ -1,14 +1,17 @@
 package btcwallet
 
 import (
+	"bytes"
 	"context"
 	"math"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/chain"
@@ -488,4 +491,107 @@ func TestCheckMempoolAcceptance(t *testing.T) {
 			publisher.AssertExpectations(t)
 		})
 	}
+}
+
+// TestFetchTxSuccess verifies that BtcWallet.FetchTx maps missing wallet txns
+// to (nil, nil) per the WalletController.FetchTx contract and returns the
+// matching tx when present.
+func TestFetchTxSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Start a wallet and publish one valid tx paying an owned
+	// P2WPKH address so FetchTx can query both missing and stored txids.
+	w := newSQLiteUnitTestWallet(t)
+	mockChain, ok := w.chain.(*bwmock.Chain)
+	require.True(t, ok)
+	mockChain.On("NotifyReceived", mock.Anything).Return(nil).Maybe()
+
+	addr, err := w.NewAddress(
+		lnwallet.WitnessPubKey, false, lnwallet.DefaultAccountName,
+	)
+	require.NoError(t, err)
+
+	pkScript, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+
+	existingTx := wire.NewMsgTx(2)
+	existingTx.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: wire.OutPoint{
+			Hash:  chainhash.Hash{0x11},
+			Index: 0,
+		},
+	})
+	existingTx.AddTxOut(wire.NewTxOut(10_000, pkScript))
+	txHash := existingTx.TxHash()
+
+	acceptResults := []*btcjson.TestMempoolAcceptResult{{
+		Txid:    txHash.String(),
+		Allowed: true,
+	}}
+	mockChain.On("TestMempoolAccept",
+		[]*wire.MsgTx{existingTx}, float64(0),
+	).Return(acceptResults, nil).Once()
+	mockChain.On("SendRawTransaction",
+		existingTx, false,
+	).Return(&txHash, nil).Once()
+
+	require.NoError(t, w.PublishTransaction(existingTx, ""))
+
+	var rawTx bytes.Buffer
+	require.NoError(t, existingTx.Serialize(&rawTx))
+
+	canonicalTx := wire.NewMsgTx(2)
+	err = canonicalTx.Deserialize(bytes.NewReader(rawTx.Bytes()))
+	require.NoError(t, err)
+
+	testCases := []struct {
+		name   string
+		txHash chainhash.Hash
+		expTx  *wire.MsgTx
+	}{
+		{
+			name:   "missing tx returns nil",
+			txHash: chainhash.Hash{0xaa},
+			expTx:  nil,
+		},
+		{
+			name:   "found tx returns stored tx",
+			txHash: txHash,
+			expTx:  canonicalTx,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Call FetchTx with the case's txid to verify missing
+			// vs stored tx lookup behavior.
+			gotTx, err := w.FetchTx(tc.txHash)
+
+			// Confirm FetchTx returns no error and matches the
+			// expected nil or stored tx.
+			require.NoError(t, err)
+			require.Equal(t, tc.expTx, gotTx)
+		})
+	}
+}
+
+// TestFetchTxError verifies that BtcWallet.FetchTx propagates unexpected
+// backend lookup errors unchanged.
+func TestFetchTxError(t *testing.T) {
+	t.Parallel()
+
+	// Create a wallet and close its underlying database so FetchTx hits a
+	// storage failure rather than a missing-tx result.
+	w := newSQLiteUnitTestWallet(t)
+	require.NoError(t, w.db.Close())
+
+	// Query FetchTx against the closed wallet database to trigger the
+	// backend error path.
+	gotTx, err := w.FetchTx(chainhash.Hash{0xbb})
+
+	// Verify FetchTx returns a nil tx alongside a non-nil backend error.
+	require.Nil(t, gotTx)
+	require.Error(t, err)
 }
