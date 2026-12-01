@@ -893,6 +893,7 @@ func (d *DefaultWalletImpl) BuildChainControl(
 		lnWalletConfig, walletController, partialChainControl,
 	)
 	if err != nil {
+		_ = walletController.Stop()
 		err := fmt.Errorf("unable to create chain control: %w", err)
 		d.logger.Error(err)
 		return nil, err
@@ -959,6 +960,9 @@ func (d *RPCSignerWalletImpl) BuildChainControl(
 		d.logger.Error(err)
 		return &ChainControlResult{CleanUp: cleanUp}, err
 	}
+	cleanUpTasks = append(cleanUpTasks, func() {
+		_ = walletController.Stop()
+	})
 
 	// Create the remote signer connection instance.
 	remoteSignerConn, err := rpcwallet.BuildRemoteSignerConnection(
