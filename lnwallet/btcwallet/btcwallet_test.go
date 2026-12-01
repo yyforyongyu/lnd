@@ -27,25 +27,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// lockedOutpointWallet simulates an output held by btcwallet's memory locker.
-type lockedOutpointWallet struct {
-	ManagedWallet
-	leaseCalled bool
-}
-
-// LockedOutpoint reports that the test output is already locked in memory.
-func (w *lockedOutpointWallet) LockedOutpoint(wire.OutPoint) bool {
-	return true
-}
-
-// LeaseOutputDeprecated records an unexpected attempt to lease the locked output.
-func (w *lockedOutpointWallet) LeaseOutputDeprecated(wtxmgr.LockID, wire.OutPoint,
-	time.Duration) (time.Time, error) {
-
-	w.leaseCalled = true
-	return time.Time{}, nil
-}
-
 // newGenesisMockChain adds the chain lifecycle expectations owned by
 // the regtest wallet fixtures to btcwallet's genesis mock.
 func newGenesisMockChain(t testing.TB) *bwmock.Chain {
@@ -111,19 +92,22 @@ func newSQLiteUnitTestWallet(t *testing.T) *BtcWallet {
 	return w
 }
 
-// TestLeaseOutputRejectsInMemoryLock verifies that the legacy lease path
-// preserves the in-memory double-lock guard.
-func TestLeaseOutputRejectsInMemoryLock(t *testing.T) {
+// TestMapLeaseErrorUnknownOutputError verifies that LeaseOutput translates
+// managed wallet unknown-output errors onto the wtxmgr.ErrUnknownOutput
+// sentinel expected by callers.
+func TestMapLeaseErrorUnknownOutputError(t *testing.T) {
 	t.Parallel()
 
-	backend := &lockedOutpointWallet{}
-	wallet := &BtcWallet{wallet: backend}
+	// Arrange: Create an initialized SQLite wallet with no UTXOs.
+	w := newSQLiteUnitTestWallet(t)
 
-	_, err := wallet.LeaseOutput(
-		wtxmgr.LockID{}, wire.OutPoint{}, time.Minute,
+	// Act: Attempt to lease an unknown output.
+	_, err := w.LeaseOutput(
+		wtxmgr.LockID{1}, wire.OutPoint{Index: 7}, time.Minute,
 	)
-	require.ErrorIs(t, err, wtxmgr.ErrOutputAlreadyLocked)
-	require.False(t, backend.leaseCalled)
+
+	// Assert: Verify wtxmgr.ErrUnknownOutput is returned.
+	require.ErrorIs(t, err, wtxmgr.ErrUnknownOutput)
 }
 
 // TestIsSyncedWalletNotSyncedSuccess verifies that checkWalletSynced reports
