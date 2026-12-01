@@ -58,10 +58,19 @@ const (
 	nestedP2WKH                 testInputType = 2
 	singleKeyP2WSH              testInputType = 3
 	singleKeyDoubleTweakedP2WSH testInputType = 4
+	hardenedP2WKH               testInputType = 5
 )
 
 func (i testInputType) keyPath() []uint32 {
 	switch i {
+	case hardenedP2WKH:
+		return []uint32{
+			hardenedKey(waddrmgr.KeyScopeBIP0084.Purpose),
+			hardenedKey(0),
+			hardenedKey(0),
+			0, hardenedKey(1),
+		}
+
 	case nestedP2WKH:
 		return []uint32{
 			hardenedKey(waddrmgr.KeyScopeBIP0049Plus.Purpose),
@@ -105,7 +114,7 @@ func (i testInputType) output(t *testing.T,
 		err           error
 	)
 	switch i {
-	case plainP2WKH:
+	case plainP2WKH, hardenedP2WKH:
 		h := address.Hash160(privKey.PubKey().SerializeCompressed())
 		addr, err = address.NewAddressWitnessPubKeyHash(h, netParams)
 		require.NoError(t, err)
@@ -167,7 +176,7 @@ func (i testInputType) output(t *testing.T,
 		require.NoError(t, err)
 
 	default:
-		t.Fatalf("invalid input type")
+		require.FailNow(t, "invalid input type")
 	}
 
 	pkScript, err := txscript.PayToAddrScript(addr)
@@ -259,22 +268,32 @@ func TestSignPsbt(t *testing.T) {
 	testCases := []struct {
 		name      string
 		inputType testInputType
-	}{{
-		name:      "plain P2WKH",
-		inputType: plainP2WKH,
-	}, {
-		name:      "tweaked P2WKH",
-		inputType: tweakedP2WKH,
-	}, {
-		name:      "nested P2WKH",
-		inputType: nestedP2WKH,
-	}, {
-		name:      "single key P2WSH",
-		inputType: singleKeyP2WSH,
-	}, {
-		name:      "single key double tweaked P2WSH",
-		inputType: singleKeyDoubleTweakedP2WSH,
-	}}
+	}{
+		{
+			name:      "plain P2WKH",
+			inputType: plainP2WKH,
+		},
+		{
+			name:      "tweaked P2WKH",
+			inputType: tweakedP2WKH,
+		},
+		{
+			name:      "nested P2WKH",
+			inputType: nestedP2WKH,
+		},
+		{
+			name:      "single key P2WSH",
+			inputType: singleKeyP2WSH,
+		},
+		{
+			name:      "single key double tweaked P2WSH",
+			inputType: singleKeyDoubleTweakedP2WSH,
+		},
+		{
+			name:      "hardened P2WKH",
+			inputType: hardenedP2WKH,
+		},
+	}
 
 	for _, tc := range testCases {
 
