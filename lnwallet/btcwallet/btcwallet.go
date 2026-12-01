@@ -2,6 +2,7 @@ package btcwallet
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -635,6 +636,25 @@ func (b *BtcWallet) AddressInfo(a address.Address) (*base.AddressInfo, error) {
 	return &info, nil
 }
 
+// importedAddrTypesForScope maps a default BIP key scope to the raw imported
+// address types belonging to that scope across KVDB and SQL stores.
+func importedAddrTypesForScope(
+	scope waddrmgr.KeyScope) []waddrmgr.AddressType {
+
+	schema, ok := waddrmgr.ScopeAddrMap[scope]
+	if !ok {
+		return nil
+	}
+
+	if scope == waddrmgr.KeyScopeBIP0086 {
+		return []waddrmgr.AddressType{
+			schema.ExternalAddrType, waddrmgr.TaprootScript,
+		}
+	}
+
+	return []waddrmgr.AddressType{schema.ExternalAddrType}
+}
+
 // kvdbImportedAccounts queries each default key scope's "imported" account
 // deterministically on KVDB wallets so per-scope ImportedKeyCount values are
 // never dropped by map-ordered ListAccountsByName short-circuiting.
@@ -864,6 +884,37 @@ func (b *BtcWallet) RequiredReserve(
 	return reserved
 }
 
+// toWalletAddressProperties converts btcwallet AddressInfo entries into
+// lnwallet AddressProperty entries, formatting custom purpose-1017 keys as
+// hex-encoded compressed public keys with zero on-chain balance.
+func toWalletAddressProperties(listed []base.AddressInfo,
+	isLndCustom bool) []lnwallet.AddressProperty {
+
+	props := make([]lnwallet.AddressProperty, len(listed))
+	for idx := range listed {
+		info := listed[idx]
+		addressString := info.Addr.String()
+		balance := info.Balance
+		if isLndCustom && info.PubKey != nil {
+			addressString = hex.EncodeToString(
+				info.PubKey.SerializeCompressed(),
+			)
+			balance = 0
+		}
+
+		_, _, derivationPath, _ := Bip32DerivationFromAddress(&info)
+		props[idx] = lnwallet.AddressProperty{
+			Address:        addressString,
+			Internal:       info.Internal,
+			Balance:        balance,
+			PublicKey:      info.PubKey,
+			DerivationPath: derivationPath,
+		}
+	}
+
+	return props
+}
+
 // ListAddresses retrieves all the addresses along with their balance. An
 // account name filter can be provided to filter through all of the
 // wallet accounts and return the addresses of only those matching.
@@ -872,112 +923,112 @@ func (b *BtcWallet) RequiredReserve(
 func (b *BtcWallet) ListAddresses(name string,
 	showCustomAccounts bool) (lnwallet.AccountAddressMap, error) {
 
+	ctx := context.Background()
+
 	accounts, err := b.ListAccounts(name, nil)
 	if err != nil {
 		return nil, err
 	}
 
 	addresses := make(lnwallet.AccountAddressMap)
-	addressBalance := make(map[string]btcutil.Amount)
-
-	// Retrieve all the unspent ouputs.
-	outputs, err := b.wallet.ListUnspentDeprecated(0, math.MaxInt32, "")
-	if err != nil {
-		return nil, err
-	}
-
-	// Calculate the total balance of each address.
-	for _, output := range outputs {
-		amount, err := btcutil.NewAmount(output.Amount)
-		if err != nil {
-			return nil, err
-		}
-
-		addressBalance[output.Address] += amount
-	}
-
 	for _, accntDetails := range accounts {
 		accntScope := accntDetails.KeyScope
-		if accntDetails.AccountNumber == nil {
+		isLndCustom := accntScope.Purpose == keychain.BIP0043Purpose
+		if isLndCustom && !showCustomAccounts {
 			continue
 		}
-		managedAddrs, err := b.wallet.AccountManagedAddresses(
-			accntDetails.KeyScope,
-			uint32(*accntDetails.AccountNumber),
+
+		// Imported raw keys on SQL can span multiple address types
+		// under the synthetic "imported" account name.
+		isImported := accntDetails.AccountName ==
+			waddrmgr.ImportedAddrAccountName
+		if isImported {
+			props, err := b.listImportedAccountAddresses(
+				ctx, accntScope, accntDetails.AccountName,
+			)
+			if err != nil {
+				return nil, err
+			}
+			if len(props) > 0 {
+				addresses[accntDetails] = props
+			}
+
+			continue
+		}
+
+		listedAddrs, err := b.wallet.ListAddresses(
+			ctx, base.AddressQuery{
+				IncludeDetails: true,
+				Scope:          &accntScope,
+				AccountName:    accntDetails.AccountName,
+			},
 		)
 		if err != nil {
 			return nil, err
 		}
-
-		// Only consider those accounts which have addresses.
-		if len(managedAddrs) == 0 {
+		if len(listedAddrs) == 0 {
 			continue
 		}
+		if isLndCustom {
+			sortCustomListedAddrs(listedAddrs)
+		}
 
-		// All the lnd internal/custom keys for channels and other
-		// functionality are derived from the same scope. Since they
-		// aren't really used as addresses and will never have an
-		// on-chain balance, we'll want to show the public key instead.
-		isLndCustom := accntScope.Purpose == keychain.BIP0043Purpose
-		addressProperties := make(
-			[]lnwallet.AddressProperty, len(managedAddrs),
+		addresses[accntDetails] = toWalletAddressProperties(
+			listedAddrs, isLndCustom,
 		)
-
-		for idx, managedAddr := range managedAddrs {
-			addr := managedAddr.Address()
-			addressString := addr.String()
-
-			// Hex-encode the compressed public key for custom lnd
-			// keys, addresses don't make a lot of sense.
-			var (
-				pubKey         *btcec.PublicKey
-				derivationPath string
-			)
-			pka, ok := managedAddr.(waddrmgr.ManagedPubKeyAddress)
-			if ok {
-				pubKey = pka.PubKey()
-
-				_, _, derivationPath, _ =
-					Bip32DerivationFromAddress(&base.AddressInfo{
-						Addr:   pka.Address(),
-						PubKey: pka.PubKey(),
-						Derivation: func() *base.AddressDerivation {
-							scope, path, ok := pka.DerivationInfo()
-							if !ok {
-								return nil
-							}
-							return &base.AddressDerivation{
-								KeyScope: scope,
-								Account:  path.InternalAccount,
-								Branch:   path.Branch,
-								Index:    path.Index,
-							}
-						}(),
-					})
-			}
-			if pubKey != nil && isLndCustom {
-				addressString = hex.EncodeToString(
-					pubKey.SerializeCompressed(),
-				)
-			}
-
-			addressProperties[idx] = lnwallet.AddressProperty{
-				Address:        addressString,
-				Internal:       managedAddr.Internal(),
-				Balance:        addressBalance[addressString],
-				PublicKey:      pubKey,
-				DerivationPath: derivationPath,
-			}
-		}
-
-		if accntScope.Purpose != keychain.BIP0043Purpose ||
-			showCustomAccounts {
-
-			addresses[accntDetails] = addressProperties
-		}
 	}
 
 	return addresses, nil
+}
+
+// sortCustomListedAddrs orders listed purpose-1017 entries with external
+// addresses before internal addresses and ascending derivation index per
+// branch so RPC callers retain deterministic key-family ordering.
+func sortCustomListedAddrs(listed []base.AddressInfo) {
+	slices.SortStableFunc(listed, func(a, b base.AddressInfo) int {
+		if a.Internal != b.Internal {
+			if !a.Internal {
+				return -1
+			}
+
+			return 1
+		}
+
+		if a.Derivation != nil && b.Derivation != nil {
+			return cmp.Compare(
+				a.Derivation.Index, b.Derivation.Index,
+			)
+		}
+
+		return 0
+	})
+}
+
+// listImportedAccountAddresses lists addresses under the "imported" account for
+// accntScope across all supported raw imported address types (including both
+// TaprootPubKey and TaprootScript under BIP-0086).
+func (b *BtcWallet) listImportedAccountAddresses(ctx context.Context,
+	accntScope waddrmgr.KeyScope,
+	accountName string) ([]lnwallet.AddressProperty, error) {
+
+	var allProps []base.AddressInfo
+	for _, addrType := range importedAddrTypesForScope(accntScope) {
+		at := addrType
+		listed, err := b.wallet.ListAddresses(ctx, base.AddressQuery{
+			IncludeDetails: true,
+			AccountName:    accountName,
+			AddrType:       &at,
+		})
+		if err != nil {
+			return nil, err
+		}
+		allProps = append(allProps, listed...)
+	}
+	if len(allProps) == 0 {
+		return nil, nil
+	}
+
+	return toWalletAddressProperties(allProps, false), nil
 }
 
 // CreateAccount creates a new account within the given key scope, deriving the
