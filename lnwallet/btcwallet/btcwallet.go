@@ -28,6 +28,7 @@ import (
 	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wallet/txauthor"
 	"github.com/btcsuite/btcwallet/wallet/txrules"
+	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -233,12 +234,30 @@ func New(cfg Config, blockCache *blockcache.BlockCache) (*BtcWallet, error) {
 		w = opened
 	}
 
-	// Enforce watch-only custody consistency before returning BtcWallet.
+	// Enforce watch-only custody consistency and perform any requested
+	// legacy KVDB watch-only conversion before returning BtcWallet so
+	// callers reading InternalWallet() observe the converted wallet.
 	if w.IsWatchOnly() && !cfg.WatchOnly {
 		cleanupOwned()
 		return nil, fmt.Errorf("wallet is watch-only but we expect " +
 			"it not to be; check if remote signing was disabled " +
 			"by accident")
+	}
+
+	if !w.IsWatchOnly() && cfg.WatchOnly && cfg.MigrateWatchOnly {
+		newMgr, newWallet, err := migrateKVDBWalletToWatchOnly(
+			ctx, mgr, mgrCfg, pubPass, cfg.PrivatePass,
+			cfg.NetParams,
+			chainKeyScope,
+		)
+		if err != nil {
+			mgr = nil
+			cleanupOwned()
+			return nil, err
+		}
+
+		mgr = newMgr
+		w = newWallet
 	}
 
 	finalWallet := &BtcWallet{
@@ -257,6 +276,155 @@ func New(cfg Config, blockCache *blockcache.BlockCache) (*BtcWallet, error) {
 	)
 
 	return finalWallet, nil
+}
+
+// ensureKVDBScope fetches or initializes a waddrmgr scoped key manager within
+// an open read-write KVDB tx.
+func ensureKVDBScope(ns walletdb.ReadWriteBucket, addrMgr *waddrmgr.Manager,
+	scope waddrmgr.KeyScope, schema waddrmgr.ScopeAddrSchema) (
+	waddrmgr.AccountStore, error) {
+
+	scopedStore, err := addrMgr.FetchScopedKeyManager(scope)
+	if waddrmgr.IsError(err, waddrmgr.ErrScopeNotFound) {
+		scopedStore, err = addrMgr.NewScopedKeyManager(
+			ns, scope, schema,
+		)
+	}
+
+	return scopedStore, err
+}
+
+// ensureKVDBScopesAndAccounts initializes any missing default scopes and
+// purpose-1017 Lightning key-family accounts 0..255 inside one KVDB tx before
+// purging private key material.
+func ensureKVDBScopesAndAccounts(ns walletdb.ReadWriteBucket,
+	addrMgr *waddrmgr.Manager, privPass []byte,
+	chainKeyScope waddrmgr.KeyScope) error {
+
+	if err := addrMgr.Unlock(ns, privPass); err != nil {
+		return err
+	}
+
+	for _, scope := range LndDefaultKeyScopes {
+		schema := waddrmgr.ScopeAddrMap[scope]
+		if _, err := ensureKVDBScope(
+			ns, addrMgr, scope, schema,
+		); err != nil {
+			return err
+		}
+	}
+
+	lnSchema := waddrmgr.ScopeAddrMap[waddrmgr.KeyScopeBIP0084]
+	lnStore, err := ensureKVDBScope(ns, addrMgr, chainKeyScope, lnSchema)
+	if err != nil {
+		return err
+	}
+
+	lnScopedMgr, ok := lnStore.(*waddrmgr.ScopedKeyManager)
+	if !ok {
+		return fmt.Errorf("unexpected purpose-1017 scope store %T",
+			lnStore)
+	}
+
+	for acct := uint32(1); acct <= maxLightningKeyFamilyAccount; acct++ {
+		_, err := lnScopedMgr.AccountName(ns, acct)
+		if err == nil {
+			continue
+		}
+		if !waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound) {
+			return err
+		}
+
+		if err := lnScopedMgr.NewRawAccount(ns, acct); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// migrateKVDBWalletToWatchOnly stops the active Manager, ensures default scopes
+// and Lightning key-family accounts 0..255 exist inside a single KVDB tx while
+// converting waddrmgr to watch-only, and restarts Manager.
+//
+// Deprecated: Retained strictly for migrating legacy KVDB wallets (slated for
+// removal when KVDB wallet support is retired); native SQL wallets enforce
+// immutable watch-only custody at creation time per ADR-0012.
+func migrateKVDBWalletToWatchOnly(ctx context.Context, mgr *base.Manager,
+	mgrCfg base.ManagerConfig, pubPass, privPass []byte,
+	netParams *chaincfg.Params,
+	chainKeyScope waddrmgr.KeyScope) (*base.Manager, *base.Wallet, error) {
+
+	if mgr == nil || mgrCfg.OpenKVDB == nil {
+		return nil, nil, errors.New("watch-only migration requires " +
+			"active KVDB manager and opener")
+	}
+
+	if err := mgr.Stop(); err != nil {
+		return nil, nil, fmt.Errorf("stop wallet manager before "+
+			"watch-only migration: %w", err)
+	}
+
+	kvDB, err := mgrCfg.OpenKVDB(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open kvdb for watch-only "+
+			"migration: %w", err)
+	}
+
+	convErr := walletdb.Update(kvDB, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
+		if ns == nil {
+			return errors.New("waddrmgr namespace bucket missing")
+		}
+
+		addrMgr, err := waddrmgr.Open(ns, pubPass, netParams)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			addrMgr.Close()
+		}()
+
+		err = ensureKVDBScopesAndAccounts(
+			ns, addrMgr, privPass, chainKeyScope,
+		)
+		if err != nil {
+			return err
+		}
+
+		return addrMgr.ConvertToWatchingOnly(ns)
+	})
+	closeErr := kvDB.Close()
+	if convErr != nil {
+		return nil, nil, fmt.Errorf("convert kvdb wallet to "+
+			"watch-only: %w", convErr)
+	}
+	if closeErr != nil {
+		return nil, nil, fmt.Errorf("close kvdb after watch-only "+
+			"migration: %w", closeErr)
+	}
+
+	mgrCfg.KVDBPubPassphrase = pubPass
+	newMgr, err := base.NewManager(ctx, mgrCfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	wallets, err := newMgr.Start(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(wallets) == 0 {
+		_ = newMgr.Stop()
+		return nil, nil, errors.New("watch-only wallet missing after " +
+			"migration")
+	}
+	if !wallets[0].IsWatchOnly() {
+		_ = newMgr.Stop()
+		return nil, nil, errors.New("wallet remained spendable after " +
+			"watch-only migration")
+	}
+
+	return newMgr, wallets[0], nil
 }
 
 // openOrCreateManagedWallet starts the supplied chain source, initializes a
