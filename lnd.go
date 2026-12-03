@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcwallet/wallet"
 	proxy "github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/lightningnetwork/lnd/autopilot"
 	"github.com/lightningnetwork/lnd/build"
@@ -32,6 +33,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/watchonlyrpc"
 	"github.com/lightningnetwork/lnd/lnwallet"
+	"github.com/lightningnetwork/lnd/lnwallet/btcwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/rpcwallet"
 	"github.com/lightningnetwork/lnd/macaroons"
 	"github.com/lightningnetwork/lnd/monitoring"
@@ -741,6 +743,22 @@ func Main(cfg *Config, lisCfg ListenerCfg, implCfg *ImplementationCfg,
 		return mkErr("unable to load permanent TLS certificate", err)
 	}
 
+	// Mark any scheduled startup recovery rescan as pending before RPC
+	// becomes active so GetRecoveryInfo does not report finished during
+	// the initial pre-rewind header scan.
+	unlockParams := activeChainControl.Cfg.WalletUnlockParams
+	resetWalletTxns := unlockParams != nil &&
+		unlockParams.ResetWalletTransactions
+	var onResyncStarted func()
+	if resetWalletTxns && unlockParams.RecoveryWindow > 0 {
+		rpcServer.startupRescanPending.Store(true)
+		defer rpcServer.startupRescanPending.Store(false)
+
+		onResyncStarted = func() {
+			rpcServer.startupRescanPending.Store(false)
+		}
+	}
+
 	// Now we have created all dependencies necessary to populate and
 	// start the RPC server.
 	err = rpcServer.addDeps(
@@ -763,20 +781,13 @@ func Main(cfg *Config, lisCfg ListenerCfg, implCfg *ImplementationCfg,
 		return mkErr("error notifying ready", err)
 	}
 
-	// We'll wait until we're fully synced to continue the start up of the
-	// remainder of the daemon. This ensures that we don't accept any
-	// possibly invalid state transitions, or accept channels with spent
-	// funds.
-	_, bestHeight, err := activeChainControl.ChainIO.GetBestBlock()
-	if err != nil {
-		return mkErr("unable to determine chain tip", err)
-	}
-
-	ltndLog.InfoS(ctx, "Waiting for chain backend to finish sync",
-		slog.Int64("start_height", int64(bestHeight)))
-
-	interrupted, err := waitForWalletSynced(
-		ctx, activeChainControl.Wallet, interceptor.ShutdownChannel(),
+	// Wait until the chain backend and wallet finish initial sync, and run
+	// any requested startup tx rewind before starting the peer server.
+	internalWallet := resolveInternalWallet(activeChainControl.Wallet)
+	interrupted, err := syncStartupWallet(
+		ctx, activeChainControl.Wallet, internalWallet,
+		activeChainControl.ChainIO, resetWalletTxns,
+		onResyncStarted, interceptor.ShutdownChannel(),
 	)
 	if err != nil {
 		return mkErr("error syncing wallet during startup", err)
@@ -784,14 +795,6 @@ func Main(cfg *Config, lisCfg ListenerCfg, implCfg *ImplementationCfg,
 	if interrupted {
 		return nil
 	}
-
-	_, bestHeight, err = activeChainControl.ChainIO.GetBestBlock()
-	if err != nil {
-		return mkErr("unable to determine chain tip", err)
-	}
-
-	ltndLog.InfoS(ctx, "Chain backend is fully synced!",
-		"end_height", bestHeight)
 
 	// With all the relevant chains initialized, we can finally start the
 	// server itself. We start the server in an asynchronous goroutine so
@@ -908,6 +911,235 @@ func waitForWalletSynced(ctx context.Context, walletSyncer startupWalletSyncer,
 			}
 		}
 	}
+}
+
+// internalWalletProvider exposes the underlying managed btcwallet instance
+// from a concrete wallet controller.
+type internalWalletProvider interface {
+	InternalWallet() btcwallet.ManagedWallet
+}
+
+// resolveInternalWallet traverses wallet controller wrappers to extract the
+// underlying wallet.Controller when backed by btcwallet.
+func resolveInternalWallet(w lnwallet.WalletController) wallet.Controller {
+	for w != nil {
+		if provider, ok := w.(internalWalletProvider); ok {
+			if iw := provider.InternalWallet(); iw != nil {
+				return iw
+			}
+
+			return nil
+		}
+
+		wrapper, ok := w.(lnwallet.WalletControllerWrapper)
+		if !ok {
+			return nil
+		}
+
+		w = wrapper.UnwrapWalletController()
+	}
+
+	return nil
+}
+
+// isShutdownClosed reports whether shutdownChan has been closed.
+func isShutdownClosed(shutdownChan <-chan struct{}) bool {
+	select {
+	case <-shutdownChan:
+		return true
+	default:
+		return false
+	}
+}
+
+// bindShutdownCancel returns a child context canceled when either ctx or
+// shutdownChan closes, and a cleanup function joining the watcher goroutine.
+func bindShutdownCancel(ctx context.Context,
+	shutdownChan <-chan struct{}) (context.Context, func()) {
+
+	rewindCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+
+		select {
+		case <-shutdownChan:
+			cancel()
+		case <-done:
+		}
+	}()
+
+	return rewindCtx, func() {
+		close(done)
+		cancel()
+		wg.Wait()
+	}
+}
+
+// startupInfoResult carries the result of an asynchronous Wallet.Info query.
+type startupInfoResult struct {
+	info *wallet.Info
+	err  error
+}
+
+// readStartupWalletInfo queries internalWallet.Info while observing shutdown
+// and caller cancellation signals.
+func readStartupWalletInfo(ctx context.Context,
+	internalWallet wallet.Controller,
+	shutdownChan <-chan struct{}) (*wallet.Info, bool, error) {
+
+	resCh := make(chan startupInfoResult, 1)
+	go func() {
+		info, err := internalWallet.Info(ctx)
+		resCh <- startupInfoResult{info: info, err: err}
+	}()
+
+	select {
+	case <-shutdownChan:
+		return nil, true, nil
+
+	case <-ctx.Done():
+		if isShutdownClosed(shutdownChan) {
+			return nil, true, nil
+		}
+
+		return nil, false, ctx.Err()
+
+	case res := <-resCh:
+		if res.err != nil && isShutdownClosed(shutdownChan) {
+			return nil, true, nil
+		}
+
+		return res.info, false, res.err
+	}
+}
+
+// runStartupResync calls internalWallet.Resync until the local rewind commits
+// or fails cleanly, waiting on transient busy-syncer states before retrying.
+func runStartupResync(rewindCtx, parentCtx context.Context,
+	walletSyncer startupWalletSyncer, internalWallet wallet.Controller,
+	startHeight uint32, shutdownChan <-chan struct{}) (bool, error) {
+
+	for {
+		err := internalWallet.Resync(rewindCtx, startHeight)
+		if err == nil {
+			return false, nil
+		}
+		if isShutdownClosed(shutdownChan) {
+			return true, nil
+		}
+		if rewindCtx.Err() != nil {
+			return false, rewindCtx.Err()
+		}
+		if !errors.Is(err, wallet.ErrStateForbidden) {
+			return false, fmt.Errorf("unable to resync "+
+				"wallet history: %w", err)
+		}
+
+		interrupted, waitErr := waitForWalletSynced(
+			parentCtx, walletSyncer, shutdownChan,
+		)
+		if waitErr != nil || interrupted {
+			return interrupted, waitErr
+		}
+	}
+}
+
+// rewindStartupWallet rewinds the wallet to its birthday block after initial
+// sync settles, invokes onResyncStarted once rewind commits, and waits for
+// post-rewind catch-up before startup continues.
+func rewindStartupWallet(ctx context.Context,
+	walletSyncer startupWalletSyncer, internalWallet wallet.Controller,
+	onResyncStarted func(), shutdownChan <-chan struct{}) (bool, error) {
+
+	if internalWallet == nil {
+		return false, errors.New("missing internal wallet " +
+			"for tx history reset")
+	}
+
+	rewindCtx, cleanup := bindShutdownCancel(ctx, shutdownChan)
+	defer cleanup()
+
+	preInfo, interrupted, err := readStartupWalletInfo(
+		rewindCtx, internalWallet, shutdownChan,
+	)
+	if err != nil {
+		return false, fmt.Errorf("unable to rewind wallet "+
+			"history: %w", err)
+	}
+	if interrupted {
+		return true, nil
+	}
+
+	startHeight := uint32(0)
+	if preInfo.BirthdayBlock.Height > 0 {
+		startHeight = uint32(preInfo.BirthdayBlock.Height)
+	}
+
+	ltndLog.WarnS(ctx, "Rewinding wallet to birthday block for "+
+		"rescan; remember to disable reset-wallet-transactions "+
+		"on next startup", nil)
+
+	interrupted, err = runStartupResync(
+		rewindCtx, ctx, walletSyncer, internalWallet, startHeight,
+		shutdownChan,
+	)
+	if err != nil || interrupted {
+		return interrupted, err
+	}
+
+	if onResyncStarted != nil {
+		onResyncStarted()
+	}
+
+	return waitForWalletSynced(ctx, walletSyncer, shutdownChan)
+}
+
+// syncStartupWallet waits for the wallet to reach initial chain sync, runs an
+// optional birthday rewind when resetWalletTxns is true, and waits for
+// post-rewind catch-up before startup continues.
+func syncStartupWallet(ctx context.Context, walletSyncer startupWalletSyncer,
+	internalWallet wallet.Controller, chainIO lnwallet.BlockChainIO,
+	resetWalletTxns bool, onResyncStarted func(),
+	shutdownChan <-chan struct{}) (bool, error) {
+
+	_, bestHeight, err := chainIO.GetBestBlock()
+	if err != nil {
+		return false, fmt.Errorf("unable to determine chain tip: %w",
+			err)
+	}
+
+	ltndLog.InfoS(ctx, "Waiting for chain backend to finish sync",
+		slog.Int64("start_height", int64(bestHeight)))
+
+	interrupted, err := waitForWalletSynced(ctx, walletSyncer, shutdownChan)
+	if err != nil || interrupted {
+		return interrupted, err
+	}
+
+	if resetWalletTxns {
+		interrupted, err = rewindStartupWallet(
+			ctx, walletSyncer, internalWallet, onResyncStarted,
+			shutdownChan,
+		)
+		if err != nil || interrupted {
+			return interrupted, err
+		}
+	}
+
+	_, bestHeight, err = chainIO.GetBestBlock()
+	if err != nil {
+		return false, fmt.Errorf("unable to determine chain tip: %w",
+			err)
+	}
+
+	ltndLog.InfoS(ctx, "Chain backend is fully synced!",
+		"end_height", bestHeight)
+
+	return false, nil
 }
 
 // bakeMacaroon creates a new macaroon with newest version and the given
