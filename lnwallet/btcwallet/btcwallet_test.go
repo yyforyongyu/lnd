@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"math"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
@@ -23,6 +25,9 @@ import (
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/btcsuite/btcwallet/wtxmgr"
+	"github.com/lightninglabs/neutrino"
+	"github.com/lightninglabs/neutrino/blockntfns"
+	"github.com/lightninglabs/neutrino/headerfs"
 	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/kvdb"
@@ -113,6 +118,157 @@ func TestMapLeaseErrorUnknownOutputError(t *testing.T) {
 
 	// Assert: Verify wtxmgr.ErrUnknownOutput is returned.
 	require.ErrorIs(t, err, wtxmgr.ErrUnknownOutput)
+}
+
+// neutrinoTipMock replaces the tip snapshot and feed used by startup.
+type neutrinoTipMock struct {
+	neutrino.ChainSource
+	mock.Mock
+}
+
+// BestBlock returns the tip visible at the requested snapshot.
+func (m *neutrinoTipMock) BestBlock() (*headerfs.BlockStamp, error) {
+	args := m.Called()
+	tip, _ := args.Get(0).(*headerfs.BlockStamp)
+
+	return tip, args.Error(1)
+}
+
+// Subscribe supplies the ordered feed that delivers subsequent chain tips.
+func (m *neutrinoTipMock) Subscribe(height uint32) (*blockntfns.Subscription,
+	error) {
+
+	args := m.Called(height)
+	sub, _ := args.Get(0).(*blockntfns.Subscription)
+
+	return sub, args.Error(1)
+}
+
+// TestWaitForNeutrinoSync verifies that reorgs cannot use an obsolete fresh
+// tip to finish startup. A stale wait ends on cancellation or wallet stop.
+func TestWaitForNeutrinoSync(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		wantErr error
+	}{
+		{
+			name: "fresh tip after reorgs",
+		},
+		{
+			name:    "canceled",
+			wantErr: context.Canceled,
+		},
+		{
+			name:    "wallet stopped",
+			wantErr: wallet.ErrWalletStopped,
+		},
+	}
+	for _, tc := range cases {
+		run := func(t *testing.T) {
+			// Arrange a stale initial snapshot and an
+			// ordered feed whose release we can verify.
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			tipTime := time.Now().Add(-3 * time.Hour)
+			staleHeader := wire.BlockHeader{Timestamp: tipTime}
+			freshHeader := wire.BlockHeader{Timestamp: time.Now()}
+			connect := blockntfns.NewBlockConnected(freshHeader, 2)
+			events := make(chan blockntfns.BlockNtfn, 2)
+			txs := make(chan *wallet.TxEvent)
+			release := make(chan struct{}, 1)
+			defer close(release)
+			source := &neutrinoTipMock{}
+			enrolled := source.On("Subscribe", uint32(0)).
+				Return(&blockntfns.Subscription{
+					Notifications: events,
+					Cancel: func() {
+						source.MethodCalled("Cancel")
+					},
+				}, nil).Once()
+			source.On("BestBlock").Return(
+				&headerfs.BlockStamp{Timestamp: tipTime}, nil,
+			).Once().NotBefore(enrolled)
+			if tc.wantErr == nil {
+				expectTip := func(ts time.Time) *mock.Call {
+					return source.On("BestBlock").Return(
+						&headerfs.BlockStamp{
+							Timestamp: ts,
+						}, nil,
+					).Once()
+				}
+				// Hold the first readiness call across a reorg.
+				firstReady := source.On("WaitForSync", ctx).
+					Return(nil).Once().
+					Run(func(mock.Arguments) { <-release })
+				secondReady := source.On("WaitForSync", ctx).
+					Return(nil).Once()
+				mock.InOrder(
+					expectTip(tipTime),
+					expectTip(freshHeader.Timestamp),
+					firstReady,
+					expectTip(tipTime),
+					expectTip(freshHeader.Timestamp),
+					secondReady,
+					expectTip(freshHeader.Timestamp),
+				)
+			}
+			source.On("Cancel").Return().Once()
+			t.Cleanup(func() { source.AssertExpectations(t) })
+
+			// Act by waiting on the stale tip before canceling,
+			// stopping the wallet, or delivering the reorgs.
+			waitForWallet := func(waitCtx context.Context) error {
+				return source.MethodCalled(
+					"WaitForSync", waitCtx,
+				).Error(0)
+			}
+			result := make(chan error, 1)
+			go func() {
+				result <- waitForNeutrinoSync(
+					ctx, source, waitForWallet, txs,
+				)
+			}()
+			synctest.Wait()
+
+			// Assert the wait blocks on the stale tip. Wallet
+			// shutdown must release it with the chain feed open.
+			require.Empty(t, result)
+			switch {
+			case errors.Is(tc.wantErr, context.Canceled):
+				cancel()
+			case errors.Is(tc.wantErr, wallet.ErrWalletStopped):
+				close(txs)
+			default:
+				disconnect := blockntfns.NewBlockDisconnected(
+					freshHeader, 2, staleHeader,
+				)
+
+				// Check the current tip after the detach.
+				events <- connect
+				events <- disconnect
+				synctest.Wait()
+				require.Empty(t, result)
+
+				// The fresh snapshot starts readiness. Undo
+				// that tip before releasing the wallet call.
+				events <- connect
+				synctest.Wait()
+				events <- disconnect
+				release <- struct{}{}
+				synctest.Wait()
+				require.Empty(t, result)
+
+				events <- connect
+			}
+			require.ErrorIs(t, <-result, tc.wantErr)
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, run)
+		})
+	}
 }
 
 // TestIsSyncedWalletNotSyncedSuccess verifies that checkWalletSynced reports

@@ -288,6 +288,11 @@ func (w *WalletController) IsSynced() (bool, int64, error) {
 	return true, int64(0), nil
 }
 
+// WaitForSync lets the already-synced fixture honor startup cancellation.
+func (w *WalletController) WaitForSync(ctx context.Context) error {
+	return ctx.Err()
+}
+
 // GetRecoveryInfo currently returns dummy values.
 func (w *WalletController) GetRecoveryInfo() (bool, float64, error) {
 	return true, float64(1), nil

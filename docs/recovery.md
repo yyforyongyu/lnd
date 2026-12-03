@@ -194,8 +194,9 @@ rescan.
 
 The recovery methods described above assume a clean slate for a node, so
 there's no existing UTXO or key data in the node's database. However, there are
-times when an _existing_ node may want to _manually_ rescan the chain. We have
-a command line flag for that! Just start `lnd` and add the following flag:
+times when an _existing_ node may want to _manually_ rescan the chain.
+The deprecated `--reset-wallet-transactions` flag is still available for
+an in-place rescan.
 ```shell
 $  lnd --reset-wallet-transactions
 ```

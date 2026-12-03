@@ -30,6 +30,7 @@ import (
 	"github.com/btcsuite/btcwallet/wallet/txrules"
 	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/btcsuite/btcwallet/wtxmgr"
+	"github.com/lightninglabs/neutrino"
 	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
@@ -59,6 +60,9 @@ const (
 	// supported by btcwallet's persisted no-expiry output leases, which
 	// release once a spending tx reaches one confirmation.
 	NoExpiryLeaseConfs uint32 = 1
+
+	// walletSyncTipMaxAge is lnd's freshness limit for a synced chain tip.
+	walletSyncTipMaxAge = 2 * time.Hour
 )
 
 var (
@@ -2422,8 +2426,7 @@ func checkWalletSynced(info *base.SyncInfo,
 		return false, 0, err
 	}
 
-	minus2Hours := time.Now().Add(-2 * time.Hour)
-	if blockHeader.Timestamp.Before(minus2Hours) {
+	if blockHeader.Timestamp.Before(time.Now().Add(-walletSyncTipMaxAge)) {
 		return false, bestTimestamp, nil
 	}
 
@@ -2442,6 +2445,105 @@ func (b *BtcWallet) IsSynced() (bool, int64, error) {
 	}
 
 	return checkWalletSynced(info, b.chain)
+}
+
+// WaitForSync waits for the managed wallet's live readiness. Neutrino also
+// needs lnd's stricter freshness gate before daemon startup can continue.
+// Live-ready wallets apply newly arriving blocks asynchronously.
+func (b *BtcWallet) WaitForSync(ctx context.Context) error {
+	client, ok := b.chain.(*chain.NeutrinoClient)
+	if !ok {
+		return b.wallet.WaitForSync(ctx)
+	}
+
+	// NewNeutrinoClient installs the active service. A custom client may
+	// supply an interface implementation without this block feed.
+	service, ok := client.CS.(*neutrino.ChainService)
+	if !ok {
+		return errors.New("Neutrino tip feed unavailable")
+	}
+
+	source := &neutrino.RescanChainSource{ChainService: service}
+
+	// A wallet can stop while Neutrino continues serving a stale tip.
+	// Use the transaction stream's closure to observe wallet shutdown.
+	txs, cancel, err := b.wallet.SubscribeTxns(ctx)
+	if err != nil {
+		return err
+	}
+	defer cancel()
+
+	return waitForNeutrinoSync(ctx, source, b.wallet.WaitForSync, txs)
+}
+
+// waitForNeutrinoSync waits for a fresh filter-ready tip and live wallet
+// readiness. The chain notifier starts later, so use Neutrino's own feed.
+func waitForNeutrinoSync(ctx context.Context, source neutrino.ChainSource,
+	waitForWallet func(context.Context) error,
+	txs <-chan *base.TxEvent) error {
+
+	// Subscribe before taking the snapshot so a fresh tip arriving while
+	// we read it will also be delivered by the subscription.
+	sub, err := source.Subscribe(0)
+	if err != nil {
+		return fmt.Errorf("subscribe to Neutrino tip: %w", err)
+	}
+	defer sub.Cancel()
+
+	tip, err := source.BestBlock()
+	if err != nil {
+		return fmt.Errorf("read Neutrino tip: %w", err)
+	}
+
+	for {
+		if time.Since(tip.Timestamp) <= walletSyncTipMaxAge {
+			// Ask for wallet readiness after the freshness wait.
+			if err = waitForWallet(ctx); err != nil {
+				return err
+			}
+
+			// A disconnect during readiness can restore a stale
+			// parent before startup can resume.
+			tip, err = source.BestBlock()
+			if err != nil {
+				return fmt.Errorf("read Neutrino tip: %w", err)
+			}
+			if time.Since(tip.Timestamp) <= walletSyncTipMaxAge {
+				return nil
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+
+		case _, ok := <-txs:
+			if !ok {
+				// Context cancellation also closes the stream.
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+
+				return base.ErrWalletStopped
+			}
+
+		case event, ok := <-sub.Notifications:
+			if !ok {
+				return errors.New("Neutrino tip stream closed")
+			}
+
+			// A buffered connect can outlive its block, so read
+			// the current tip when a notification appears fresh.
+			tipAge := time.Since(event.ChainTip().Timestamp)
+			if tipAge > walletSyncTipMaxAge {
+				continue
+			}
+			tip, err = source.BestBlock()
+			if err != nil {
+				return fmt.Errorf("read Neutrino tip: %w", err)
+			}
+		}
+	}
 }
 
 // GetRecoveryInfo returns a boolean indicating whether the wallet is started
