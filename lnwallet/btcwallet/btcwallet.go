@@ -239,6 +239,16 @@ func New(cfg Config, blockCache *blockcache.BlockCache) (*BtcWallet, error) {
 	}
 
 	if !w.IsWatchOnly() && cfg.WatchOnly && cfg.MigrateWatchOnly {
+		if mgrCfg.Backend != base.DBBackendKVDB {
+			cleanupOwned()
+			return nil, fmt.Errorf(
+				"--remotesigner.migrate-wallet-to-watch-only "+
+					"is only supported for legacy kvdb "+
+					"wallets, not backend %v",
+				mgrCfg.Backend,
+			)
+		}
+
 		newMgr, newWallet, err := migrateKVDBWalletToWatchOnly(
 			ctx, mgr, mgrCfg, pubPass, cfg.PrivatePass,
 			cfg.NetParams,
@@ -919,6 +929,59 @@ func importedAddrTypesForScope(
 	return []waddrmgr.AddressType{schema.ExternalAddrType}
 }
 
+// syntheticSQLImportedAccounts synthesizes AccountInfo entries for the reserved
+// "imported" alias on SQL backends, where raw imported keys and tapscripts are
+// stored as standalone address rows rather than account rows.
+func (b *BtcWallet) syntheticSQLImportedAccounts(ctx context.Context,
+	scopeFilter *waddrmgr.KeyScope) ([]*base.AccountInfo, error) {
+
+	var scopes []waddrmgr.KeyScope
+	if scopeFilter != nil {
+		scopes = []waddrmgr.KeyScope{*scopeFilter}
+	} else {
+		scopes = LndDefaultKeyScopes
+	}
+
+	importedName := waddrmgr.ImportedAddrAccountName
+
+	var out []*base.AccountInfo
+	for _, scope := range scopes {
+		addrTypes := importedAddrTypesForScope(scope)
+		if len(addrTypes) == 0 {
+			continue
+		}
+
+		var importedCount uint32
+		for _, addrType := range addrTypes {
+			at := addrType
+			listed, err := b.wallet.ListAddresses(
+				ctx, base.AddressQuery{
+					AccountName: importedName,
+					AddrType:    &at,
+				},
+			)
+			if err != nil {
+				return nil, err
+			}
+			importedCount += uint32(len(listed))
+		}
+		if importedCount == 0 {
+			continue
+		}
+
+		out = append(out, &base.AccountInfo{
+			AccountName:      importedName,
+			IsImported:       true,
+			IsWatchOnly:      true,
+			ImportedKeyCount: importedCount,
+			KeyScope:         scope,
+			AddrSchema:       waddrmgr.ScopeAddrMap[scope],
+		})
+	}
+
+	return out, nil
+}
+
 // kvdbImportedAccounts queries each default key scope's "imported" account
 // deterministically on KVDB wallets so per-scope ImportedKeyCount values are
 // never dropped by map-ordered ListAccountsByName short-circuiting.
@@ -942,9 +1005,25 @@ func (b *BtcWallet) kvdbImportedAccounts(
 	return out, nil
 }
 
+// allImportedAccounts returns imported accounts across default key scopes for
+// either legacy KVDB stores or native SQL synthetic "imported" aliases.
+func (b *BtcWallet) allImportedAccounts(
+	ctx context.Context) ([]*base.AccountInfo, error) {
+
+	if b.isKVDBBackend() {
+		return b.kvdbImportedAccounts(ctx)
+	}
+
+	return b.syntheticSQLImportedAccounts(ctx, nil)
+}
+
 // listAccountByNameAndScope fetches a single named account in keyScope.
 func (b *BtcWallet) listAccountByNameAndScope(ctx context.Context, name string,
 	keyScope waddrmgr.KeyScope) ([]*base.AccountInfo, error) {
+
+	if name == waddrmgr.ImportedAddrAccountName && !b.isKVDBBackend() {
+		return b.syntheticSQLImportedAccounts(ctx, &keyScope)
+	}
 
 	account, err := b.wallet.GetAccount(ctx, keyScope, name)
 	if err != nil {
@@ -979,9 +1058,16 @@ func (b *BtcWallet) listAccountsByScope(ctx context.Context,
 		if importedAcct != nil {
 			res = append(res, importedAcct)
 		}
+
+		return res, nil
 	}
 
-	return res, nil
+	synthImported, err := b.syntheticSQLImportedAccounts(ctx, &keyScope)
+	if err != nil {
+		return nil, err
+	}
+
+	return append(res, synthImported...), nil
 }
 
 // ListAccounts retrieves all accounts belonging to the wallet by default. A
@@ -1023,7 +1109,7 @@ func (b *BtcWallet) listAccountsByName(ctx context.Context,
 	name string) ([]*base.AccountInfo, error) {
 
 	if name == waddrmgr.ImportedAddrAccountName {
-		return b.kvdbImportedAccounts(ctx)
+		return b.allImportedAccounts(ctx)
 	}
 
 	accounts, err := b.wallet.ListAccountsByName(ctx, name)
@@ -1069,7 +1155,7 @@ func (b *BtcWallet) listAllAccounts(
 		}
 	}
 
-	importedAccts, err := b.kvdbImportedAccounts(ctx)
+	importedAccts, err := b.allImportedAccounts(ctx)
 	if err != nil {
 		return nil, err
 	}
