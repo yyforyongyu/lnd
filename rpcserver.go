@@ -611,6 +611,10 @@ type rpcServer struct {
 
 	cfg *Config
 
+	// startupRescanPending holds wallet recovery progress at zero while an
+	// initial startup sync completes ahead of a scheduled birthday rewind.
+	startupRescanPending atomic.Bool
+
 	// subServers are a set of sub-RPC servers that use the same gRPC and
 	// listening sockets as the main RPC server, but which maintain their
 	// own independent service. This allows us to expose a set of
@@ -3587,13 +3591,23 @@ func (r *rpcServer) GetDebugInfo(_ context.Context,
 	return resp, nil
 }
 
+// walletRecoveryInfo returns the current wallet recovery mode and rescan
+// progress, holding progress at zero while a startup birthday rewind is queued.
+func (r *rpcServer) walletRecoveryInfo() (bool, float64, error) {
+	if r.startupRescanPending.Load() {
+		return true, 0, nil
+	}
+
+	return r.server.cc.Wallet.GetRecoveryInfo()
+}
+
 // GetRecoveryInfo returns a boolean indicating whether the wallet is started
 // in recovery mode, whether the recovery is finished, and the progress made
 // so far.
 func (r *rpcServer) GetRecoveryInfo(ctx context.Context,
 	in *lnrpc.GetRecoveryInfoRequest) (*lnrpc.GetRecoveryInfoResponse, error) {
 
-	isRecoveryMode, progress, err := r.server.cc.Wallet.GetRecoveryInfo()
+	isRecoveryMode, progress, err := r.walletRecoveryInfo()
 	if err != nil {
 		return nil, fmt.Errorf("unable to get wallet recovery info: %w",
 			err)
@@ -6892,8 +6906,7 @@ func (r *rpcServer) StopDaemon(_ context.Context,
 		// manually continue the rescan process next time by using
 		// `lncli unlock --recovery_window X` otherwise some funds
 		// wouldn't be picked up.
-		isRecoveryMode, progress, err := r.server.cc.Wallet.
-			GetRecoveryInfo()
+		isRecoveryMode, progress, err := r.walletRecoveryInfo()
 		if err != nil {
 			return nil, fmt.Errorf("unable to get wallet recovery "+
 				"info: %w", err)
