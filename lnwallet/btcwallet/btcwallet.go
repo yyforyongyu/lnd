@@ -1230,7 +1230,36 @@ func (b *BtcWallet) ImportAccount(name string,
 		AddrType:             *addrType,
 	}
 
-	accountInfo, err := b.wallet.ImportAccount(ctx, importParams, dryRun)
+	// Preview the import through Wallet.ImportAccount so btcwallet's
+	// canonical key validation, key-version mapping, and address-type
+	// mapping run once, then attempt a scoped import first so free BIP-0032
+	// account slots persist their account number and derivation origin.
+	// Because preview already validated the account name and xpub
+	// identity, ErrAccountAlreadyExists on the scoped attempt indicates an
+	// occupied numeric slot (including legacy KVDB numberless imports), in
+	// which case we fall back to an unscoped import.
+	preview, err := b.wallet.ImportAccount(ctx, importParams, true)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	scopedParams := importParams
+	scope := preview.KeyScope
+	schema := preview.AddrSchema
+	scopedParams.Scope = &scope
+	scopedParams.AddrSchema = &schema
+
+	accountInfo, err := b.wallet.ImportAccount(ctx, scopedParams, dryRun)
+	if errors.Is(err, base.ErrAccountAlreadyExists) {
+		if dryRun {
+			accountInfo = preview
+			err = nil
+		} else {
+			accountInfo, err = b.wallet.ImportAccount(
+				ctx, importParams, false,
+			)
+		}
+	}
 	if err != nil {
 		return nil, nil, nil, err
 	}
