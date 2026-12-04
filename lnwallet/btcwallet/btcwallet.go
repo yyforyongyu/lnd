@@ -9,7 +9,10 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
@@ -38,6 +41,10 @@ import (
 
 const (
 	defaultAccount = uint32(waddrmgr.DefaultAccountNum)
+
+	// maxLightningKeyFamilyAccount is the highest purpose-1017 account
+	// index eagerly initialized for Lightning key families.
+	maxLightningKeyFamilyAccount = uint32(255)
 
 	// dryRunImportAccountNumAddrs represents the number of addresses we'll
 	// derive for an imported account's external and internal branch when a
@@ -120,6 +127,10 @@ type BtcWallet struct {
 	accountMtx sync.Mutex
 
 	blockCache *blockcache.BlockCache
+
+	// lightningAcctsInit caches whether purpose-1017 accounts 0..255 have
+	// already been initialized on this spendable wallet.
+	lightningAcctsInit atomic.Bool
 
 	*input.MusigSessionManager
 }
@@ -353,6 +364,39 @@ func ensureDefaultScopes(ctx context.Context, w base.AccountManager) error {
 	return nil
 }
 
+// ensureLightningAccounts creates any missing purpose-1017 accounts 0..255 on a
+// spendable wallet so ListAccounts exports all Lightning key-family XPubs.
+func ensureLightningAccounts(ctx context.Context, w base.AccountManager,
+	chainKeyScope waddrmgr.KeyScope) error {
+
+	existing, err := w.ListAccountsByScope(ctx, chainKeyScope)
+	if err != nil && !keychain.IsAccountNotFoundErr(err) {
+		return err
+	}
+
+	haveAcct := make(map[uint32]bool, len(existing))
+	for i := range existing {
+		if existing[i].AccountNumber != nil {
+			haveAcct[uint32(*existing[i].AccountNumber)] = true
+		}
+	}
+
+	for acct := uint32(0); acct <= maxLightningKeyFamilyAccount; acct++ {
+		if haveAcct[acct] {
+			continue
+		}
+
+		err := keychain.EnsureLightningAccount(
+			ctx, w, chainKeyScope, acct,
+		)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // ensureChainAccount creates a missing purpose-1017 account on demand under
 // accountMtx when a spendable wallet encounters an uninitialized custom family.
 func (b *BtcWallet) ensureChainAccount(ctx context.Context,
@@ -364,6 +408,31 @@ func (b *BtcWallet) ensureChainAccount(ctx context.Context,
 	return keychain.EnsureLightningAccount(
 		ctx, b.wallet, b.chainKeyScope, account,
 	)
+}
+
+// ensureAllLightningAccounts lazily initializes any missing purpose-1017
+// accounts 0..255 once on spendable wallets when listing accounts across the
+// Lightning key scope.
+func (b *BtcWallet) ensureAllLightningAccounts(ctx context.Context) error {
+	if b.wallet.IsWatchOnly() || b.lightningAcctsInit.Load() {
+		return nil
+	}
+
+	b.accountMtx.Lock()
+	defer b.accountMtx.Unlock()
+
+	if b.lightningAcctsInit.Load() {
+		return nil
+	}
+
+	err := ensureLightningAccounts(ctx, b.wallet, b.chainKeyScope)
+	if err != nil {
+		return err
+	}
+
+	b.lightningAcctsInit.Store(true)
+
+	return nil
 }
 
 // Start unlocks spendable wallets and ensures default on-chain key scopes are
@@ -699,9 +768,44 @@ func (b *BtcWallet) kvdbImportedAccounts(
 	return out, nil
 }
 
-// listAccountByNameAndScope fetches a single named account within keyScope.
+// parseLightningAccountName parses canonical purpose-1017 account names
+// ("default" -> 0 and "act:<n>" -> n in 1..maxLightningKeyFamilyAccount).
+func parseLightningAccountName(name string) (uint32, bool) {
+	if name == lnwallet.DefaultAccountName {
+		return 0, true
+	}
+
+	suffix, ok := strings.CutPrefix(name, "act:")
+	if !ok || suffix == "" {
+		return 0, false
+	}
+
+	parsed, err := strconv.ParseUint(suffix, 10, 32)
+	if err != nil || parsed == 0 ||
+		parsed > uint64(maxLightningKeyFamilyAccount) {
+
+		return 0, false
+	}
+	if strconv.FormatUint(parsed, 10) != suffix {
+		return 0, false
+	}
+
+	return uint32(parsed), true
+}
+
+// listAccountByNameAndScope fetches a single named account within keyScope,
+// lazily ensuring canonical purpose-1017 accounts on spendable wallets.
 func (b *BtcWallet) listAccountByNameAndScope(ctx context.Context, name string,
 	keyScope waddrmgr.KeyScope) ([]*base.AccountInfo, error) {
+
+	if !b.wallet.IsWatchOnly() && keyScope == b.chainKeyScope {
+		if acctNum, ok := parseLightningAccountName(name); ok {
+			err := b.ensureChainAccount(ctx, acctNum)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	account, err := b.wallet.GetAccount(ctx, keyScope, name)
 	if err != nil {
@@ -711,9 +815,16 @@ func (b *BtcWallet) listAccountByNameAndScope(ctx context.Context, name string,
 	return []*base.AccountInfo{account}, nil
 }
 
-// listAccountsByScope returns all accounts in keyScope.
+// listAccountsByScope returns all accounts in keyScope, lazily initializing
+// purpose-1017 key-family accounts when listing b.chainKeyScope.
 func (b *BtcWallet) listAccountsByScope(ctx context.Context,
 	keyScope waddrmgr.KeyScope) ([]*base.AccountInfo, error) {
+
+	if keyScope == b.chainKeyScope {
+		if err := b.ensureAllLightningAccounts(ctx); err != nil {
+			return nil, err
+		}
+	}
 
 	accounts, err := b.wallet.ListAccountsByScope(ctx, keyScope)
 	if err != nil && !keychain.IsAccountNotFoundErr(err) {
@@ -816,6 +927,10 @@ func isLndDefaultScope(scope waddrmgr.KeyScope) bool {
 // purpose-1017 accounts across the wallet.
 func (b *BtcWallet) listAllAccounts(
 	ctx context.Context) ([]*base.AccountInfo, error) {
+
+	if err := b.ensureAllLightningAccounts(ctx); err != nil {
+		return nil, err
+	}
 
 	allAccounts, err := b.wallet.ListAccounts(ctx)
 	if err != nil && !keychain.IsAccountNotFoundErr(err) {
