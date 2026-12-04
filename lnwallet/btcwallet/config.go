@@ -64,11 +64,9 @@ type Config struct {
 	// CoinType specifies the BIP 44 coin type to be used for derivation.
 	CoinType uint32
 
-	// Wallet is an unlocked wallet instance that is set if the
-	// UnlockerService has already opened and unlocked the wallet. If this
-	// is nil, then a wallet might have just been created or is simply not
-	// encrypted at all, in which case it should be attempted to be loaded
-	// normally when creating the BtcWallet.
+	// Wallet is a started wallet instance that is set if the
+	// UnlockerService or startup builder has already opened or created the
+	// wallet. If nil, New starts a Manager and creates or loads the wallet.
 	Wallet *wallet.Wallet
 
 	// Manager is the active wallet.Manager owning Wallet when startup has
@@ -79,9 +77,6 @@ type Config struct {
 	// for constructing a wallet.Manager when Manager is nil or needs to be
 	// restarted during watch-only KVDB migration.
 	ManagerConfig *wallet.ManagerConfig
-
-	// LoaderOptions holds functional wallet db loader options.
-	LoaderOptions []LoaderOption
 
 	// CoinSelectionStrategy is the strategy that is used for selecting
 	// coins when funding a transaction.

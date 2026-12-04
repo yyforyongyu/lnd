@@ -436,14 +436,6 @@ func (b *BtcWallet) fetchPrivKey(
 	}
 }
 
-// maybeTweakPrivKey examines the single and double tweak parameters on the
-// passed sign descriptor and may perform a mapping on the passed private key
-// in order to utilize the tweaks, if populated. If both tweak parameters are
-// set, then both are applied in the following order:
-//
-//	a) double tweak
-//	b) single tweak
-//
 // buildKeyTweak constructs a wallet.KeyTweak applying the revocation double
 // tweak first and the additive single tweak second using only public key
 // metadata and tweak scalars so the base private key remains inside keyVault.
@@ -851,6 +843,5 @@ func (b *BtcWallet) SignCompactWithAddr(addr address.Address,
 	return ecdsa.SignCompact(privKey, digest, addrInfo.Compressed), nil
 }
 
-// A compile time check to ensure that BtcWallet implements the MessageSigner
-// interface.
+// Compile-time check to ensure that BtcWallet implements MessageSigner.
 var _ lnwallet.MessageSigner = (*BtcWallet)(nil)
