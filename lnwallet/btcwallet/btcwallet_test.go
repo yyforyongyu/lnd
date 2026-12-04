@@ -647,3 +647,22 @@ func TestFetchTxError(t *testing.T) {
 	require.Nil(t, gotTx)
 	require.ErrorIs(t, err, wallet.ErrWalletStopped)
 }
+
+// TestListAccountsLightningScope verifies that querying an explicit Lightning
+// scope lists the same families available to an unfiltered account query.
+func TestListAccountsLightningScope(t *testing.T) {
+	// Arrange: Select the Lightning key scope on a fresh wallet.
+	w := newSQLiteUnitTestWallet(t)
+
+	// Act: Query the scope and its highest family before any unfiltered
+	// listing or key derivation.
+	accounts, err := w.ListAccounts("", &w.chainKeyScope)
+	require.NoError(t, err)
+	family, err := w.ListAccounts("act:255", &w.chainKeyScope)
+	require.NoError(t, err)
+
+	// Assert: The scope lists all families and the name selects only one.
+	require.Len(t, accounts, 256)
+	require.Len(t, family, 1)
+	require.Equal(t, "act:255", family[0].AccountName)
+}
