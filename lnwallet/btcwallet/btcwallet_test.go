@@ -21,13 +21,13 @@ import (
 
 // lockedOutpointWallet simulates an output held by btcwallet's memory locker.
 type lockedOutpointWallet struct {
-	wallet.Interface
+	ManagedWallet
 	leaseCalled bool
 }
 
 // syncStateWallet is a minimal wallet backend for testing IsSynced.
 type syncStateWallet struct {
-	wallet.Interface
+	ManagedWallet
 
 	chainSynced bool
 	syncState   waddrmgr.BlockStamp
@@ -49,8 +49,8 @@ func (w *lockedOutpointWallet) LockedOutpoint(wire.OutPoint) bool {
 	return true
 }
 
-// LeaseOutput records an unexpected attempt to lease the locked output.
-func (w *lockedOutpointWallet) LeaseOutput(wtxmgr.LockID, wire.OutPoint,
+// LeaseOutputDeprecated records an unexpected attempt to lease the locked output.
+func (w *lockedOutpointWallet) LeaseOutputDeprecated(wtxmgr.LockID, wire.OutPoint,
 	time.Duration) (time.Time, error) {
 
 	w.leaseCalled = true

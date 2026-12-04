@@ -9,17 +9,16 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcwallet/waddrmgr"
-	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/stretchr/testify/require"
 )
 
-// createAccountWallet is a minimal fake of btcwallet's base.Interface covering
+// createAccountWallet is a minimal wallet fixture covering
 // only the calls CreateAccount makes. The embedded interface is deliberately
 // left nil so that any additional call this test does not expect panics loudly
 // rather than silently returning a zero value.
 type createAccountWallet struct {
-	base.Interface
+	ManagedWallet
 
 	// existing maps a key scope to the account names that already exist in
 	// it, which drives the duplicate-name lookups.
@@ -53,7 +52,7 @@ func (w *createAccountWallet) AccountPropertiesByName(scope waddrmgr.KeyScope,
 // implement NextAccount, standing in for a wallet backend that cannot derive
 // new accounts.
 type lookupOnlyWallet struct {
-	base.Interface
+	ManagedWallet
 }
 
 // AccountPropertiesByName always reports the account as missing.
@@ -243,7 +242,7 @@ func TestCreateAccountSerialisesCallers(t *testing.T) {
 // serialisingWallet records created accounts and tracks how many callers are
 // ever inside CreateAccount's check-then-create section at once.
 type serialisingWallet struct {
-	base.Interface
+	ManagedWallet
 
 	mtx      sync.Mutex
 	names    []string
