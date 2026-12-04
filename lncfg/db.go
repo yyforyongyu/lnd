@@ -9,6 +9,8 @@ import (
 
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btclog/v2"
+	"github.com/btcsuite/btcwallet/wallet"
+	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/kvdb/etcd"
 	"github.com/lightningnetwork/lnd/kvdb/postgres"
@@ -751,6 +753,61 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 		),
 		CloseFuncs: closeFuncs,
 	}, nil
+}
+
+// ResolveBoltWalletConfig configures wallet storage for a local bbolt
+// directory and its non-creating discovery opener.
+func ResolveBoltWalletConfig(walletDBPath string,
+	boltCfg *kvdb.BoltConfig) (wallet.ManagerConfig,
+	func(context.Context) (walletdb.DB, error)) {
+
+	var (
+		dbTimeout         = kvdb.DefaultDBTimeout
+		noFreelistSync    bool
+		autoCompact       bool
+		autoCompactMinAge time.Duration
+	)
+	if boltCfg != nil {
+		if boltCfg.DBTimeout != 0 {
+			dbTimeout = boltCfg.DBTimeout
+		}
+		noFreelistSync = boltCfg.NoFreelistSync
+		autoCompact = boltCfg.AutoCompact
+		autoCompactMinAge = boltCfg.AutoCompactMinAge
+	}
+
+	boltWalletCfg := &kvdb.BoltBackendConfig{
+		DBPath:            walletDBPath,
+		DBFileName:        WalletDBName,
+		DBTimeout:         dbTimeout,
+		NoFreelistSync:    noFreelistSync,
+		AutoCompact:       autoCompact,
+		AutoCompactMinAge: autoCompactMinAge,
+	}
+
+	// Probe the same database without creating or compacting it.
+	openExisting := func(ctx context.Context) (walletdb.DB, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		return kvdb.Open(
+			kvdb.BoltBackendName,
+			filepath.Join(walletDBPath, WalletDBName),
+			noFreelistSync, dbTimeout, true,
+		)
+	}
+
+	return wallet.ManagerConfig{
+		Backend: wallet.DBBackendKVDB,
+		OpenKVDB: func(openCtx context.Context) (walletdb.DB, error) {
+			if err := openCtx.Err(); err != nil {
+				return nil, err
+			}
+
+			return kvdb.GetBoltBackend(boltWalletCfg)
+		},
+	}, openExisting
 }
 
 // SignetChallengeDigest computes the 32-byte Signet challenge digest
