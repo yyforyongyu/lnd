@@ -32,7 +32,6 @@ import (
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/keychain"
-	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 )
@@ -53,13 +52,6 @@ const (
 	// supported by btcwallet's persisted no-expiry output leases, which
 	// release once a spending tx reaches one confirmation.
 	NoExpiryLeaseConfs uint32 = 1
-
-	// walletMetaBucket is used to store wallet metadata.
-	walletMetaBucket = "lnwallet"
-
-	// walletReadyKey is used to indicate that the wallet has been
-	// initialized.
-	walletReadyKey = "ready"
 )
 
 var (
@@ -82,10 +74,6 @@ var (
 //
 //nolint:interfacebloat // One seam composes the roles of the adapter's wallet.
 type ManagedWallet interface {
-	// Keep the existing method set until the loader and each
-	// remaining legacy wallet consumer have migrated.
-	base.Interface
-
 	base.Controller
 	base.AccountManager
 	base.AddressManager
@@ -105,9 +93,7 @@ type ManagedWallet interface {
 var _ ManagedWallet = (*base.Wallet)(nil)
 
 // BtcWallet is an implementation of the lnwallet.WalletController interface
-// backed by an active instance of btcwallet. At the time of the writing of
-// this documentation, this implementation requires a full btcd node to
-// operate.
+// backed by a managed btcwallet instance.
 type BtcWallet struct {
 	// wallet provides the btcwallet operations used by this adapter.
 	wallet ManagedWallet
@@ -124,15 +110,8 @@ type BtcWallet struct {
 
 	chainKeyScope waddrmgr.KeyScope
 
-	// accountMtx serialises the calls that add a named account, meaning
-	// CreateAccount and ImportAccount. Both do the same check-then-act
-	// against the same invariant — a name must exist in at most one key
-	// scope — and both need two database transactions to do it, since
-	// btcwallet exposes no way to check and create in one. Without a lock
-	// covering both, two concurrent calls (in either combination) can pass
-	// their duplicate checks and then each create the name under a
-	// different scope, which is precisely the ambiguity the checks exist
-	// to prevent.
+	// accountMtx serialises CreateAccount, ImportAccount, and on-demand
+	// purpose-1017 account creation.
 	accountMtx sync.Mutex
 
 	blockCache *blockcache.BlockCache
@@ -140,8 +119,8 @@ type BtcWallet struct {
 	*input.MusigSessionManager
 }
 
-// A compile time check to ensure that BtcWallet implements the
-// WalletController and BlockChainIO interfaces.
+// Compile-time checks to ensure that BtcWallet implements WalletController and
+// BlockChainIO.
 var _ lnwallet.WalletController = (*BtcWallet)(nil)
 var _ lnwallet.BlockChainIO = (*BtcWallet)(nil)
 
@@ -327,104 +306,6 @@ func openOrCreateManagedWallet(ctx context.Context, cfg *Config,
 	return mgr, w, nil
 }
 
-// loaderCfg holds optional wallet loader configuration.
-type loaderCfg struct {
-	dbDirPath      string
-	noFreelistSync bool
-	dbTimeout      time.Duration
-	useLocalDB     bool
-	externalDB     kvdb.Backend
-}
-
-// LoaderOption is a functional option to update the optional loader config.
-type LoaderOption func(*loaderCfg)
-
-// LoaderWithLocalWalletDB configures the wallet loader to use the local db.
-func LoaderWithLocalWalletDB(dbDirPath string, noFreelistSync bool,
-	dbTimeout time.Duration) LoaderOption {
-
-	return func(cfg *loaderCfg) {
-		cfg.dbDirPath = dbDirPath
-		cfg.noFreelistSync = noFreelistSync
-		cfg.dbTimeout = dbTimeout
-		cfg.useLocalDB = true
-	}
-}
-
-// LoaderWithExternalWalletDB configures the wallet loadr to use an external db.
-func LoaderWithExternalWalletDB(db kvdb.Backend) LoaderOption {
-	return func(cfg *loaderCfg) {
-		cfg.externalDB = db
-	}
-}
-
-// NewWalletLoader constructs a wallet loader.
-func NewWalletLoader(chainParams *chaincfg.Params, recoveryWindow uint32,
-	opts ...LoaderOption) (*base.Loader, error) {
-
-	cfg := &loaderCfg{}
-
-	// Apply all functional options.
-	for _, o := range opts {
-		o(cfg)
-	}
-
-	if cfg.externalDB != nil && cfg.useLocalDB {
-		return nil, fmt.Errorf("wallet can either be in the local or " +
-			"an external db")
-	}
-
-	if cfg.externalDB != nil {
-		loader, err := base.NewLoaderWithDB(
-			chainParams, recoveryWindow, cfg.externalDB,
-			func() (bool, error) {
-				return externalWalletExists(cfg.externalDB)
-			},
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		// Decorate wallet db with out own key such that we
-		// can always check whether the wallet exists or not.
-		loader.OnWalletCreated(onWalletCreated)
-		return loader, nil
-	}
-
-	return base.NewLoader(
-		chainParams, cfg.dbDirPath, cfg.noFreelistSync,
-		cfg.dbTimeout, recoveryWindow,
-	), nil
-}
-
-// externalWalletExists is a helper function that we use to template btcwallet's
-// Loader in order to be able check if the wallet database has been initialized
-// in an external DB.
-func externalWalletExists(db kvdb.Backend) (bool, error) {
-	exists := false
-	err := kvdb.View(db, func(tx kvdb.RTx) error {
-		metaBucket := tx.ReadBucket([]byte(walletMetaBucket))
-		if metaBucket != nil {
-			walletReady := metaBucket.Get([]byte(walletReadyKey))
-			exists = string(walletReady) == walletReadyKey
-		}
-
-		return nil
-	}, func() {})
-
-	return exists, err
-}
-
-// onWalletCreated is executed when btcwallet creates the wallet the first time.
-func onWalletCreated(tx kvdb.RwTx) error {
-	metaBucket, err := tx.CreateTopLevelBucket([]byte(walletMetaBucket))
-	if err != nil {
-		return err
-	}
-
-	return metaBucket.Put([]byte(walletReadyKey), []byte(walletReadyKey))
-}
-
 // BackEnd returns the underlying ChainService's name as a string.
 //
 // This is a part of the WalletController interface.
@@ -436,7 +317,7 @@ func (b *BtcWallet) BackEnd() string {
 	return ""
 }
 
-// InternalWallet returns the managed wallet accepted by its callers.
+// InternalWallet returns the internal managed wallet interface.
 func (b *BtcWallet) InternalWallet() ManagedWallet {
 	return b.wallet
 }
@@ -680,12 +561,17 @@ func (b *BtcWallet) LastUnusedAddress(addrType lnwallet.AddressType,
 	return info.Addr, nil
 }
 
-// IsOurAddress checks if the passed address belongs to this wallet
+// IsOurAddress checks if the passed address belongs to this wallet.
 //
 // This is a part of the WalletController interface.
 func (b *BtcWallet) IsOurAddress(a address.Address) bool {
-	result, err := b.wallet.HaveAddress(a)
-	return result && (err == nil)
+	_, err := b.wallet.GetAddressInfo(
+		context.Background(), base.GetAddressInfoQuery{
+			Addr:        a,
+			SkipBalance: true,
+		},
+	)
+	return err == nil
 }
 
 // AddressInfo returns the information about an address, if it's known to this
@@ -693,12 +579,11 @@ func (b *BtcWallet) IsOurAddress(a address.Address) bool {
 //
 // NOTE: This is a part of the WalletController interface.
 func (b *BtcWallet) AddressInfo(a address.Address) (*base.AddressInfo, error) {
-	info, err := b.wallet.GetAddressInfo(
-		context.Background(), base.GetAddressInfoQuery{
-			Addr:        a,
-			SkipBalance: true,
-		},
-	)
+	ctx := context.Background()
+	info, err := b.wallet.GetAddressInfo(ctx, base.GetAddressInfoQuery{
+		Addr:        a,
+		SkipBalance: true,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -924,8 +809,6 @@ func newAccountNotFoundError(name string) error {
 
 // RequiredReserve returns the minimum amount of satoshis that should be
 // kept in the wallet in order to fee bump anchor channels if necessary.
-// The value scales with the number of public anchor channels but is
-// capped at a maximum.
 func (b *BtcWallet) RequiredReserve(
 	numAnchorChans uint32) btcutil.Amount {
 
@@ -1087,16 +970,6 @@ func (b *BtcWallet) listImportedAccountAddresses(ctx context.Context,
 
 // CreateAccount creates a new account within the given key scope, deriving the
 // account's keys from the wallet's master key.
-//
-// In contrast to ImportAccount, which registers a watch-only account from an
-// externally supplied extended public key, the account created here is fully
-// owned by the wallet: it derives its own addresses and can sign for its own
-// outputs. That makes it usable as an isolated pocket of funds inside a single
-// wallet, because coin selection, change, balance and address derivation can
-// all be scoped to it by name.
-//
-// NOTE: The wallet must be unlocked, as deriving the account key requires
-// access to the master private key.
 //
 // This is a part of the WalletController interface.
 func (b *BtcWallet) CreateAccount(keyScope waddrmgr.KeyScope,
@@ -1285,11 +1158,7 @@ func (b *BtcWallet) ImportAccount(name string,
 	return accountInfo, externalAddrs, internalAddrs, nil
 }
 
-// ImportPublicKey imports a single derived public key into the wallet. The
-// address type can usually be inferred from the key's version, but in the case
-// of legacy versions (xpub, tpub), an address type must be specified as we
-// intend to not support importing BIP-44 keys into the wallet using the legacy
-// pay-to-pubkey-hash (P2PKH) scheme.
+// ImportPublicKey imports a single derived public key into the wallet.
 //
 // This is a part of the WalletController interface.
 func (b *BtcWallet) ImportPublicKey(pubKey *btcec.PublicKey,
@@ -1333,8 +1202,8 @@ func (insufficientFundsError) Error() string {
 	return "insufficient funds available to construct transaction"
 }
 
-// isImmatureCoinbase reports whether an unspent output is an immature coinbase
-// output that cannot yet be selected or listed for spending.
+// isImmatureCoinbase reports whether utxo was created by a coinbase tx that has
+// not yet reached CoinbaseMaturity confirmations.
 func (b *BtcWallet) isImmatureCoinbase(utxo *base.Utxo) bool {
 	return utxo.IsCoinbase &&
 		utxo.Confirmations < int32(b.netParams.CoinbaseMaturity)
@@ -1603,8 +1472,8 @@ func (b *BtcWallet) CreateSimpleTx(inputs fn.Set[wire.OutPoint],
 	return authoredTx, nil
 }
 
-// mapLeaseError maps btcwallet lease error sentinels onto the legacy wtxmgr
-// sentinels expected by WalletController callers.
+// mapLeaseError translates public wallet lease sentinel errors onto the legacy
+// wtxmgr sentinels expected by lnwallet and walletrpc callers.
 func mapLeaseError(err error) error {
 	switch {
 	case err == nil:
@@ -1773,15 +1642,8 @@ func (b *BtcWallet) ListUnspentWitness(minConfs, maxConfs int32,
 
 // mapRpcclientError maps an error from the `btcwallet/chain` package to
 // defined error in this package.
-//
-// NOTE: we are mapping the errors returned from `sendrawtransaction` RPC or
-// the reject reason from `testmempoolaccept` RPC.
 func mapRpcclientError(err error) error {
-	// If we failed to publish the transaction, check whether we got an
-	// error of known type.
 	switch {
-	// If the wallet reports a double spend, convert it to our internal
-	// ErrDoubleSpend and return.
 	case errors.Is(err, chain.ErrMempoolConflict),
 		errors.Is(err, chain.ErrMissingInputs),
 		errors.Is(err, chain.ErrTxAlreadyKnown),
@@ -1789,9 +1651,6 @@ func mapRpcclientError(err error) error {
 
 		return lnwallet.ErrDoubleSpend
 
-	// If the wallet reports that fee requirements for accepting the tx
-	// into mempool are not met, convert it to our internal ErrMempoolFee
-	// and return.
 	case errors.Is(err, chain.ErrMempoolMinFeeNotMet),
 		errors.Is(err, chain.ErrMinRelayFeeNotMet):
 
@@ -1865,35 +1724,16 @@ func (b *BtcWallet) PublishTransaction(tx *wire.MsgTx, label string) error {
 }
 
 // neutrinoBroadcastMsg is the PackageMsg returned by the neutrino best-effort
-// path. It is deliberately not "success": a neutrino light client has no
-// mempool, so it cannot confirm the package was accepted. It broadcasts the
-// transactions and reports them as broadcast-but-unverified, which callers
-// must treat as an unverified relay attempt, not a package-accept verdict.
+// path.
 const neutrinoBroadcastMsg = "broadcast-unverified"
 
 // SubmitPackage submits a package of related transactions (topologically
 // sorted, parents first and child last) for atomic validation and acceptance.
-//
-// Only the bitcoind backend performs real package submission, via the node's
-// submitpackage RPC, which lets a zero-fee v3/TRUC parent be accepted via its
-// fee-paying CPFP child (which sendrawtransaction rejects on its own). The
-// btcd backend has no submitpackage handler and returns ErrUnimplemented.
-//
-// A neutrino light client has no mempool and cannot validate or atomically
-// accept a package. As a best effort it broadcasts each transaction
-// individually over the P2P network and relies on a peer's 1p1c package relay
-// to assemble them. The returned PackageMsg is deliberately not "success": a
-// light client cannot confirm acceptance, so callers must treat the result as
-// an unverified broadcast rather than a package-accept verdict.
 func (b *BtcWallet) SubmitPackage(txns []*wire.MsgTx,
 	maxFeeRate *chainfee.SatPerVByte) (*btcjson.SubmitPackageResult,
 	error) {
 
 	if b.chain.BackEnd() == "neutrino" {
-		// The best-effort neutrino broadcast goes through plain
-		// SendRawTransaction, which cannot enforce a fee-rate ceiling,
-		// so reject a caller-provided limit rather than silently
-		// ignoring it and giving a false sense of protection.
 		if maxFeeRate != nil {
 			return nil, fmt.Errorf("max fee rate is not " +
 				"supported for neutrino package broadcast")
@@ -1921,9 +1761,6 @@ func (b *BtcWallet) SubmitPackage(txns []*wire.MsgTx,
 		}, nil
 	}
 
-	// bitcoind's submitpackage maxfeerate is expressed in BTC/kvB, so map
-	// the optional sat/vByte ceiling onto it. A nil ceiling leaves the node
-	// default unchanged; an explicit 0 disables the limit.
 	var maxFeeRateBTCPerKvB *float64
 	if maxFeeRate != nil {
 		btcPerKvB := satPerVByteToBTCPerKvB(*maxFeeRate)
@@ -1938,13 +1775,7 @@ func (b *BtcWallet) SubmitPackage(txns []*wire.MsgTx,
 const vBytesPerKvB = 1000
 
 // satPerVByteToBTCPerKvB converts a sat/vByte fee rate into the BTC/kvB unit
-// expected by bitcoind's submitpackage maxfeerate argument: 1 sat/vByte is
-// 1000 sat/kvB, and SatoshiPerBitcoin sats make a BTC, so
-// BTC/kvB = sat/vByte * 1000 / SatoshiPerBitcoin.
-//
-// NOTE: the sat/vByte input is integer, so only whole-sat/vByte ceilings are
-// expressible, and very large values lose precision once the float64 product
-// exceeds 2^53.
+// expected by bitcoind's submitpackage maxfeerate argument.
 func satPerVByteToBTCPerKvB(rate chainfee.SatPerVByte) float64 {
 	return float64(rate) * vBytesPerKvB / btcutil.SatoshiPerBitcoin
 }
