@@ -81,13 +81,37 @@ var (
 		"the default imported account")
 )
 
+// ManagedWallet is the wallet used by BtcWallet and its internal callers.
+//
+//nolint:interfacebloat // One seam composes the roles of the adapter's wallet.
+type ManagedWallet interface {
+	// Keep the existing method set until the loader and each
+	// remaining legacy wallet consumer have migrated.
+	base.Interface
+
+	base.Controller
+	base.AccountManager
+	base.AddressManager
+	base.UtxoManager
+	base.TxCreator
+	base.TxReader
+	base.TxWriter
+	base.TxSubscriber
+
+	base.TxPublisher
+	base.PsbtManager
+	base.UnsafeSigner
+}
+
+var _ ManagedWallet = (*base.Wallet)(nil)
+
 // BtcWallet is an implementation of the lnwallet.WalletController interface
 // backed by an active instance of btcwallet. At the time of the writing of
 // this documentation, this implementation requires a full btcd node to
 // operate.
 type BtcWallet struct {
-	// wallet is an active instance of btcwallet.
-	wallet base.Interface
+	// wallet provides the btcwallet operations used by this adapter.
+	wallet ManagedWallet
 
 	chain chain.Interface
 
@@ -300,9 +324,8 @@ func (b *BtcWallet) BackEnd() string {
 	return ""
 }
 
-// InternalWallet returns a pointer to the internal base wallet which is the
-// core of btcwallet.
-func (b *BtcWallet) InternalWallet() base.Interface {
+// InternalWallet returns the managed wallet accepted by its callers.
+func (b *BtcWallet) InternalWallet() ManagedWallet {
 	return b.wallet
 }
 
@@ -1186,13 +1209,7 @@ func (b *BtcWallet) LeaseOutputWithOptions(id wtxmgr.LockID,
 		)
 	}
 
-	w, ok := b.wallet.(*base.Wallet)
-	if !ok {
-		return time.Time{}, fmt.Errorf("unexpected wallet type %T",
-			b.wallet)
-	}
-
-	return w.LeaseOutput(
+	return b.wallet.LeaseOutput(
 		context.Background(), id, op, duration, base.WithNoExpiry(),
 	)
 }
@@ -1847,7 +1864,7 @@ type txSubscriptionClient struct {
 	confirmed   chan *lnwallet.TransactionDetail
 	unconfirmed chan *lnwallet.TransactionDetail
 
-	w base.Interface
+	w ManagedWallet
 
 	wg   sync.WaitGroup
 	quit chan struct{}
