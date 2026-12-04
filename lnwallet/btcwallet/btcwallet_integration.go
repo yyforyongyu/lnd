@@ -19,5 +19,9 @@ func init() {
 			passphrase, fastScrypt.N, fastScrypt.R, fastScrypt.P,
 		)
 	}
+	// Override both the secret-key constructor and default scrypt options
+	// so both legacy waddrmgr and SQL keyvault derivation stay fast in
+	// tests.
+	waddrmgr.DefaultScryptOptions = waddrmgr.FastScryptOptions
 	waddrmgr.SetSecretKeyGen(keyGen)
 }
