@@ -1578,7 +1578,17 @@ func (b *BtcWallet) SendOutputs(inputs fn.Set[wire.OutPoint],
 		return nil, err
 	}
 
-	if err := b.wallet.Broadcast(ctx, authoredTx.Tx, label); err != nil {
+	// Compute txHash after signing because P2SH-NP2WPKH SignatureScript
+	// updates mutate the legacy txid.
+	txHash := authoredTx.Tx.TxHash()
+	err = b.wallet.Broadcast(ctx, authoredTx.Tx, label)
+	if err != nil {
+		if errors.Is(err, base.ErrTxRetained) &&
+			isDefinitiveBroadcastRejection(err) {
+
+			b.deleteUnconfirmedTxBestEffort(ctx, txHash)
+		}
+
 		return nil, mapRpcclientError(err)
 	}
 
@@ -1817,11 +1827,67 @@ func mapRpcclientError(err error) error {
 	return err
 }
 
+// isDefinitiveBroadcastRejection reports whether err represents a definitive
+// mempool or relay rejection rather than a transient transport, disabled
+// mempool, already-accepted, or readback failure where retained wallet tx
+// history should be preserved.
+func isDefinitiveBroadcastRejection(err error) bool {
+	var rpcErr chain.RPCErr
+	if !errors.As(err, &rpcErr) {
+		return false
+	}
+
+	switch rpcErr {
+	case chain.ErrNoMemPool,
+		chain.ErrTxAlreadyInMempool,
+		chain.ErrTxAlreadyKnown,
+		chain.ErrTxAlreadyConfirmed:
+
+		return false
+	default:
+		return true
+	}
+}
+
+// deleteUnconfirmedTxBestEffort deletes an unconfirmed wallet tx and ignores
+// not-found or already-confirmed states during rollback or conflict cleanup.
+func (b *BtcWallet) deleteUnconfirmedTxBestEffort(ctx context.Context,
+	txHash chainhash.Hash) {
+
+	err := b.wallet.DeleteUnconfirmedTx(ctx, txHash)
+	if err != nil && !errors.Is(err, base.ErrTxNotFound) &&
+		!errors.Is(err, base.ErrTxNotUnconfirmed) {
+
+		log.Errorf("Unable to delete unconfirmed tx %v: %v", txHash,
+			err)
+	}
+}
+
 // PublishTransaction performs cursory validation (dust checks, etc), then
 // finally broadcasts the passed transaction to the Bitcoin network.
 func (b *BtcWallet) PublishTransaction(tx *wire.MsgTx, label string) error {
 	ctx := context.Background()
-	return mapRpcclientError(b.wallet.Broadcast(ctx, tx, label))
+	txHash := tx.TxHash()
+
+	existing, getErr := b.wallet.GetTx(ctx, txHash)
+	wasPublishedUnmined := getErr == nil && existing.Block == nil &&
+		existing.Status == base.TxStatusPublished
+
+	err := b.wallet.Broadcast(ctx, tx, label)
+	if err != nil {
+		// Clean up newly retained records only on definitive relay
+		// rejections so transient broadcast or readback errors retain
+		// the newly recorded tx without deleting prior state.
+		if !wasPublishedUnmined && errors.Is(err, base.ErrTxRetained) &&
+			isDefinitiveBroadcastRejection(err) {
+
+			b.deleteUnconfirmedTxBestEffort(ctx, txHash)
+		}
+
+		return mapRpcclientError(err)
+	}
+
+	return nil
 }
 
 // neutrinoBroadcastMsg is the PackageMsg returned by the neutrino best-effort
