@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/psbt/v2"
@@ -235,6 +236,30 @@ type psbtOriginMatch struct {
 	tweak      wallet.KeyTweak
 }
 
+// signerXOnly returns the x-only Schnorr public key for m.basePub after
+// applying tweak when non-zero.
+func (m psbtOriginMatch) signerXOnly(tweak wallet.KeyTweak) ([]byte, error) {
+	signerPub := m.basePub
+	if tweak != (wallet.KeyTweak{}) {
+		tweakedPub, err := tweak.PubKey(m.basePub)
+		if err != nil {
+			return nil, err
+		}
+		signerPub = tweakedPub
+	}
+
+	return schnorr.SerializePubKey(signerPub), nil
+}
+
+// psbtPreparedInput captures the computed tweak, optional narrowed SegWit v0
+// derivation, and optional single spendable Taproot origin for one PSBT input.
+type psbtPreparedInput struct {
+	tweak            wallet.KeyTweak
+	firstSegwitLocal *psbt.Bip32Derivation
+	taprootOrig      *psbtOriginMatch
+	taprootDeriv     *psbt.TaprootBip32Derivation
+}
+
 // evaluateSpendablePsbtOrigin checks whether rawPath resolves to a spendable
 // key in this wallet whose untweaked public key matches wantKey and returns
 // the matched origin details.
@@ -343,16 +368,16 @@ func extractPsbtInputTweaks(in *psbt.PInput) ([]byte, *btcec.PrivateKey) {
 	return nil, nil
 }
 
-// preparePsbtInput computes any key tweak for origIn and, when a pure SegWit
-// v0 input lists multiple spendable keys owned by this local wallet, returns
-// the first local derivation so the caller can narrow a lazy copy before
-// calling Wallet.SignPsbt.
+// preparePsbtInput computes any key tweak for origIn, returns the first
+// spendable local derivation when a pure SegWit v0 input lists multiple local
+// keys, and captures a single spendable Taproot origin for candidate
+// synthetic-control-block inputs before calling Wallet.SignPsbt.
 func (b *BtcWallet) preparePsbtInput(ctx context.Context, idx int,
-	origIn *psbt.PInput, ensured map[uint32]struct{}) (wallet.KeyTweak,
-	*psbt.Bip32Derivation, error) {
+	origIn *psbt.PInput,
+	ensured map[uint32]struct{}) (psbtPreparedInput, error) {
 
 	if err := b.ensurePsbtChainAccounts(ctx, origIn, ensured); err != nil {
-		return wallet.KeyTweak{}, nil, err
+		return psbtPreparedInput{}, err
 	}
 
 	singleTweak, doubleTweak := extractPsbtInputTweaks(origIn)
@@ -365,7 +390,7 @@ func (b *BtcWallet) preparePsbtInput(ctx context.Context, idx int,
 		var err error
 		selectedTweak, err = buildKeyTweak(nil, singleTweak, nil)
 		if err != nil {
-			return wallet.KeyTweak{}, nil, fmt.Errorf(
+			return psbtPreparedInput{}, fmt.Errorf(
 				"input %d invalid key tweak: %w", idx, err,
 			)
 		}
@@ -390,7 +415,7 @@ func (b *BtcWallet) preparePsbtInput(ctx context.Context, idx int,
 				doubleTweak, selectedTweak,
 			)
 			if err != nil {
-				return wallet.KeyTweak{}, nil, err
+				return psbtPreparedInput{}, err
 			}
 			if !ok {
 				continue
@@ -411,27 +436,279 @@ func (b *BtcWallet) preparePsbtInput(ctx context.Context, idx int,
 		}
 	}
 
-	if needDoublePub && !haveTweak {
+	hasSyntheticLeafCandidate := len(origIn.TaprootLeafScript) == 1 &&
+		len(origIn.TaprootLeafScript[0].ControlBlock) == 33 &&
+		len(origIn.TaprootBip32Derivation) > 0
+
+	// Taproot selects a synthetic-leaf candidate only when localTapCount ==
+	// 1 so inputs carrying more than one spendable local Taproot origin
+	// stay un-narrowed for Wallet.SignPsbt to reject, while also resolving
+	// doubleTweak's base public key if BIP32 records did not supply it.
+	var (
+		singleTapMatch psbtOriginMatch
+		singleTapDeriv *psbt.TaprootBip32Derivation
+		localTapCount  int
+	)
+	if hasSyntheticLeafCandidate || (needDoublePub && !haveTweak) {
 		for _, d := range origIn.TaprootBip32Derivation {
 			match, ok, err := b.evaluateSpendablePsbtOrigin(
 				ctx, idx, d.Bip32Path, d.XOnlyPubKey, true,
 				doubleTweak, selectedTweak,
 			)
 			if err != nil {
-				return wallet.KeyTweak{}, nil, err
+				return psbtPreparedInput{}, err
 			}
-			if ok {
+			if !ok {
+				continue
+			}
+
+			if !haveTweak && needDoublePub {
 				selectedTweak = match.tweak
+				haveTweak = true
+			}
+			if !hasSyntheticLeafCandidate {
+				break
+			}
+
+			localTapCount++
+			if localTapCount == 1 {
+				singleTapMatch = match
+				cloned := *d
+				singleTapDeriv = &cloned
+			}
+			if localTapCount > 1 {
 				break
 			}
 		}
 	}
 
-	if localSegwitCount <= 1 {
-		firstSegwitLocal = nil
+	res := psbtPreparedInput{
+		tweak: selectedTweak,
+	}
+	if localSegwitCount > 1 {
+		res.firstSegwitLocal = firstSegwitLocal
+	}
+	if localTapCount == 1 {
+		res.taprootOrig = &singleTapMatch
+		res.taprootDeriv = singleTapDeriv
 	}
 
-	return selectedTweak, firstSegwitLocal, nil
+	return res, nil
+}
+
+// taprootLeafCommittedByControlBlock reports whether ctrl proves leafScript
+// into spentOut's P2TR output key. Callers must pass a non-nil P2TR spentOut
+// and parsed ctrl.
+func taprootLeafCommittedByControlBlock(spentOut *wire.TxOut,
+	ctrl *txscript.ControlBlock, leafScript []byte) bool {
+
+	rootHash := ctrl.RootHash(leafScript)
+	outKey := txscript.ComputeTaprootOutputKey(
+		ctrl.InternalKey, rootHash,
+	)
+
+	return bytes.Equal(
+		schnorr.SerializePubKey(outKey), spentOut.PkScript[2:34],
+	)
+}
+
+// isRemoteSignerPlaceholderControlBlock reports whether ctrl matches the
+// synthetic 33-byte control block produced by RPCKeyRing.remoteSign, whose
+// internal key and parity mirror basePub with no Merkle proof bytes. Callers
+// must pass a non-nil basePub and parsed ctrl.
+func isRemoteSignerPlaceholderControlBlock(basePub *btcec.PublicKey,
+	ctrl *txscript.ControlBlock) bool {
+
+	if len(ctrl.InclusionProof) != 0 {
+		return false
+	}
+
+	expectedOdd := basePub.SerializeCompressed()[0] ==
+		input.PubKeyFormatCompressedOdd
+
+	return ctrl.OutputKeyYIsOdd == expectedOdd && bytes.Equal(
+		schnorr.SerializePubKey(ctrl.InternalKey),
+		schnorr.SerializePubKey(basePub),
+	)
+}
+
+// signSyntheticTaprootLeafInput signs a single-leaf Taproot script-path input
+// whose control block matches the RPCKeyRing.remoteSign placeholder (an empty
+// inclusion proof mirroring the signer's base public key) directly through
+// Wallet.ComputeRawSig. It returns (handled, stagedSig, err).
+func (b *BtcWallet) signSyntheticTaprootLeafInput(ctx context.Context,
+	packet *psbt.Packet, idx int, spentOut *wire.TxOut,
+	prevOutFetcher *txscript.MultiPrevOutFetcher,
+	sigHashes **txscript.TxSigHashes,
+	prepared psbtPreparedInput) (bool, *psbt.TaprootScriptSpendSig,
+	error) {
+
+	in := &packet.Inputs[idx]
+	if prepared.taprootOrig == nil || prepared.taprootDeriv == nil ||
+		len(prepared.taprootDeriv.LeafHashes) != 1 ||
+		len(in.TaprootLeafScript) != 1 || spentOut == nil {
+
+		return false, nil, nil
+	}
+
+	if !txscript.IsPayToTaproot(spentOut.PkScript) {
+		return false, nil, nil
+	}
+
+	tapDeriv := prepared.taprootDeriv
+	leafScript := in.TaprootLeafScript[0]
+	leaf := txscript.TapLeaf{
+		LeafVersion: leafScript.LeafVersion,
+		Script:      leafScript.Script,
+	}
+	leafHash := leaf.TapHash()
+	if !bytes.Equal(leafHash[:], tapDeriv.LeafHashes[0]) {
+		return false, nil, nil
+	}
+
+	ctrl, err := txscript.ParseControlBlock(leafScript.ControlBlock)
+	if err != nil || ctrl.LeafVersion != leafScript.LeafVersion {
+		return false, nil, nil
+	}
+
+	// Standard PSBT inputs with a valid control block stay on
+	// Wallet.SignPsbt. Genuine malformed or mismatched control blocks
+	// that do not match the remote-signer placeholder also stay on
+	// Wallet.SignPsbt so commitment checks are not bypassed.
+	committed := taprootLeafCommittedByControlBlock(
+		spentOut, ctrl, leafScript.Script,
+	)
+	placeholder := isRemoteSignerPlaceholderControlBlock(
+		prepared.taprootOrig.basePub, ctrl,
+	)
+	if committed || !placeholder {
+		return false, nil, nil
+	}
+
+	signerXOnly, err := prepared.taprootOrig.signerXOnly(prepared.tweak)
+	if err != nil {
+		return true, nil, err
+	}
+
+	for _, existing := range in.TaprootScriptSpendSig {
+		if bytes.Equal(existing.XOnlyPubKey, signerXOnly) &&
+			bytes.Equal(existing.LeafHash, leafHash[:]) {
+
+			return true, nil, nil
+		}
+	}
+
+	if *sigHashes == nil {
+		*sigHashes = txscript.NewTxSigHashes(
+			packet.UnsignedTx, prevOutFetcher,
+		)
+	}
+
+	rawSig, err := b.computeRawSig(ctx, &wallet.RawSigParams{
+		Tx:         packet.UnsignedTx,
+		InputIndex: idx,
+		Output:     spentOut,
+		SigHashes:  *sigHashes,
+		HashType:   in.SighashType,
+		Path:       prepared.taprootOrig.walletPath,
+		Tweak:      prepared.tweak,
+		Details: wallet.TaprootSpendDetails{
+			SpendPath:     wallet.ScriptPathSpend,
+			WitnessScript: leafScript.Script,
+		},
+	})
+	if err != nil {
+		if isNonMatchingOriginErr(err) {
+			return true, nil, nil
+		}
+
+		return true, nil, err
+	}
+
+	sigBytes := bytes.Clone(rawSig[:schnorr.SignatureSize])
+	stagedSig := &psbt.TaprootScriptSpendSig{
+		XOnlyPubKey: signerXOnly,
+		LeafHash:    bytes.Clone(leafHash[:]),
+		Signature:   sigBytes,
+		SigHash:     in.SighashType,
+	}
+
+	return true, stagedSig, nil
+}
+
+// psbtSigningStage manages optional lazy working-copy cloning and staged
+// synthetic-Taproot signatures during SignPsbt.
+type psbtSigningStage struct {
+	origPacket     *psbt.Packet
+	workingPacket  *psbt.Packet
+	prevOutFetcher *txscript.MultiPrevOutFetcher
+	sigHashes      *txscript.TxSigHashes
+	syntheticSigs  map[int]*psbt.TaprootScriptSpendSig
+}
+
+// working returns a lazily cloned copy of origPacket, preserving caller
+// inputs while staging derivation filtering or signature mutations safely.
+func (s *psbtSigningStage) working() (*psbt.Packet, error) {
+	if s.workingPacket == nil {
+		cloned, err := clonePsbtPacket(s.origPacket)
+		if err != nil {
+			return nil, err
+		}
+		s.workingPacket = cloned
+	}
+
+	return s.workingPacket, nil
+}
+
+// tryStageSyntheticTaprootInput signs a single-leaf synthetic-Taproot input
+// directly when its control block matches the remote-signer placeholder and
+// strips Taproot signing fields on the delegated working packet.
+func (b *BtcWallet) tryStageSyntheticTaprootInput(ctx context.Context,
+	stage *psbtSigningStage, idx int,
+	prepared psbtPreparedInput) (bool, error) {
+
+	if prepared.taprootOrig == nil {
+		return false, nil
+	}
+
+	if stage.prevOutFetcher == nil {
+		fetcher, err := wallet.PsbtPrevOutputFetcher(stage.origPacket)
+		if err != nil {
+			return false, err
+		}
+		stage.prevOutFetcher = fetcher
+	}
+
+	outPoint := stage.origPacket.UnsignedTx.TxIn[idx].PreviousOutPoint
+	spentOut := stage.prevOutFetcher.FetchPrevOutput(outPoint)
+
+	// Stage remote-signer synthetic-Taproot signatures outside the
+	// delegated packet and clear the input's Taproot fields there so
+	// Wallet.SignPsbt skips control-block validation while the caller
+	// packet stays untouched until all inputs succeed.
+	handled, stagedSig, err := b.signSyntheticTaprootLeafInput(
+		ctx, stage.origPacket, idx, spentOut, stage.prevOutFetcher,
+		&stage.sigHashes, prepared,
+	)
+	if err != nil || !handled {
+		return false, err
+	}
+
+	working, err := stage.working()
+	if err != nil {
+		return false, err
+	}
+
+	workIn := &working.Inputs[idx]
+	workIn.Bip32Derivation = nil
+	workIn.TaprootBip32Derivation = nil
+	workIn.TaprootLeafScript = nil
+	workIn.TaprootScriptSpendSig = nil
+	if stagedSig != nil {
+		stage.syntheticSigs[idx] = stagedSig
+	}
+
+	return true, nil
 }
 
 // SignPsbt expects a partial transaction with all inputs and outputs fully
@@ -452,10 +729,13 @@ func (b *BtcWallet) SignPsbt(packet *psbt.Packet) ([]uint32, error) {
 
 	ctx := context.Background()
 
+	stage := &psbtSigningStage{
+		origPacket:    packet,
+		syntheticSigs: make(map[int]*psbt.TaprootScriptSpendSig),
+	}
 	var (
-		workingPacket *psbt.Packet
-		walletTweaks  map[int]wallet.KeyTweak
-		ensuredAccts  = make(map[uint32]struct{})
+		walletTweaks map[int]wallet.KeyTweak
+		ensuredAccts = make(map[uint32]struct{})
 	)
 	for idx := range packet.Inputs {
 		in := &packet.Inputs[idx]
@@ -470,7 +750,7 @@ func (b *BtcWallet) SignPsbt(packet *psbt.Packet) ([]uint32, error) {
 			continue
 		}
 
-		tweak, firstSegwitLocal, err := b.preparePsbtInput(
+		prepared, err := b.preparePsbtInput(
 			ctx, idx, in, ensuredAccts,
 		)
 		if err != nil {
@@ -480,28 +760,38 @@ func (b *BtcWallet) SignPsbt(packet *psbt.Packet) ([]uint32, error) {
 		// Wallet.SignPsbt accepts at most one spendable local BIP32
 		// origin on an input, so lazily clone packet only when a pure
 		// SegWit v0 input has multiple spendable local origins.
-		if firstSegwitLocal != nil {
-			if workingPacket == nil {
-				workingPacket, err = clonePsbtPacket(packet)
-				if err != nil {
-					return nil, err
-				}
+		if prepared.firstSegwitLocal != nil {
+			working, err := stage.working()
+			if err != nil {
+				return nil, err
 			}
-			workingPacket.Inputs[idx].Bip32Derivation =
-				[]*psbt.Bip32Derivation{firstSegwitLocal}
+			working.Inputs[idx].Bip32Derivation =
+				[]*psbt.Bip32Derivation{
+					prepared.firstSegwitLocal,
+				}
 		}
 
-		if tweak != (wallet.KeyTweak{}) {
+		handled, err := b.tryStageSyntheticTaprootInput(
+			ctx, stage, idx, prepared,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if handled {
+			continue
+		}
+
+		if prepared.tweak != (wallet.KeyTweak{}) {
 			if walletTweaks == nil {
 				walletTweaks = make(map[int]wallet.KeyTweak)
 			}
-			walletTweaks[idx] = tweak
+			walletTweaks[idx] = prepared.tweak
 		}
 	}
 
 	targetPacket := packet
-	if workingPacket != nil {
-		targetPacket = workingPacket
+	if stage.workingPacket != nil {
+		targetPacket = stage.workingPacket
 	}
 
 	res, err := b.wallet.SignPsbt(ctx, &wallet.SignPsbtParams{
@@ -512,21 +802,29 @@ func (b *BtcWallet) SignPsbt(packet *psbt.Packet) ([]uint32, error) {
 		return nil, err
 	}
 
-	// Copy staged signatures onto packet only when signing ran on a lazy
-	// working copy.
-	if workingPacket != nil {
+	// Copy staged signatures onto packet only after signing succeeds so
+	// caller-supplied metadata stays intact.
+	signedInputs := slices.Clone(res.SignedInputs)
+	if stage.workingPacket != nil {
 		for _, signedIdx := range res.SignedInputs {
 			idx := int(signedIdx)
 			packet.Inputs[idx].PartialSigs =
-				workingPacket.Inputs[idx].PartialSigs
+				stage.workingPacket.Inputs[idx].PartialSigs
 			packet.Inputs[idx].TaprootKeySpendSig =
-				workingPacket.Inputs[idx].TaprootKeySpendSig
+				stage.workingPacket.Inputs[idx].
+					TaprootKeySpendSig
 			packet.Inputs[idx].TaprootScriptSpendSig =
-				workingPacket.Inputs[idx].TaprootScriptSpendSig
+				stage.workingPacket.Inputs[idx].
+					TaprootScriptSpendSig
 		}
 	}
+	for idx, stagedSig := range stage.syntheticSigs {
+		packet.Inputs[idx].TaprootScriptSpendSig = append(
+			packet.Inputs[idx].TaprootScriptSpendSig, stagedSig,
+		)
+		signedInputs = append(signedInputs, uint32(idx))
+	}
 
-	signedInputs := slices.Clone(res.SignedInputs)
 	slices.Sort(signedInputs)
 
 	return signedInputs, nil
