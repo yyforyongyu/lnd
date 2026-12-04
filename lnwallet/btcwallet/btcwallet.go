@@ -27,7 +27,6 @@ import (
 	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wallet/txauthor"
 	"github.com/btcsuite/btcwallet/wallet/txrules"
-	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -108,9 +107,11 @@ type BtcWallet struct {
 	// wallet provides the btcwallet operations used by this adapter.
 	wallet ManagedWallet
 
-	chain chain.Interface
+	manager *base.Manager
 
-	db walletdb.DB
+	backend base.DBBackend
+
+	chain chain.Interface
 
 	cfg *Config
 
@@ -139,65 +140,115 @@ type BtcWallet struct {
 var _ lnwallet.WalletController = (*BtcWallet)(nil)
 var _ lnwallet.BlockChainIO = (*BtcWallet)(nil)
 
-// New returns a new fully initialized instance of BtcWallet given a valid
+// New returns a new initialized instance of BtcWallet given a valid
 // configuration struct.
 func New(cfg Config, blockCache *blockcache.BlockCache) (*BtcWallet, error) {
-	// Create the key scope for the coin type being managed by this wallet.
+	ctx := context.Background()
+
 	chainKeyScope := waddrmgr.KeyScope{
 		Purpose: keychain.BIP0043Purpose,
 		Coin:    cfg.CoinType,
 	}
 
-	// Maybe the wallet has already been opened and unlocked by the
-	// WalletUnlocker. So if we get a non-nil value from the config,
-	// we assume everything is in order.
-	var wallet = cfg.Wallet
-	if wallet == nil {
-		// No ready wallet was passed, so try to open an existing one.
-		var pubPass []byte
-		if cfg.PublicPass == nil {
-			pubPass = defaultPubPassphrase
-		} else {
-			pubPass = cfg.PublicPass
+	pubPass := cfg.PublicPass
+	if len(pubPass) == 0 {
+		pubPass = defaultPubPassphrase
+	}
+	if len(cfg.PrivatePass) == 0 {
+		cfg.PrivatePass = lnwallet.DefaultPrivatePassphrase
+	}
+
+	if cfg.ManagerConfig == nil {
+		return nil, errors.New("missing wallet manager config")
+	}
+
+	mgrCfg := *cfg.ManagerConfig
+	switch {
+	case mgrCfg.ChainParams.Name != "" && cfg.NetParams != nil:
+		if mgrCfg.ChainParams.Net != cfg.NetParams.Net ||
+			mgrCfg.ChainParams.Name != cfg.NetParams.Name {
+
+			return nil, fmt.Errorf("conflicting wallet network "+
+				"parameters: config %s (%v) vs manager %s (%v)",
+				cfg.NetParams.Name, cfg.NetParams.Net,
+				mgrCfg.ChainParams.Name, mgrCfg.ChainParams.Net)
 		}
 
-		loader, err := NewWalletLoader(
-			cfg.NetParams, cfg.RecoveryWindow, cfg.LoaderOptions...,
+	case mgrCfg.ChainParams.Name == "" && cfg.NetParams != nil:
+		mgrCfg.ChainParams = *cfg.NetParams
+
+	case cfg.NetParams == nil && mgrCfg.ChainParams.Name != "":
+		params := mgrCfg.ChainParams
+		cfg.NetParams = &params
+
+	default:
+		return nil, errors.New("missing wallet network parameters")
+	}
+
+	chainSrc := cfg.ChainSource
+	if chainSrc == nil {
+		chainSrc = mgrCfg.ChainSource
+	}
+	if chainSrc == nil {
+		return nil, errors.New("missing wallet chain source")
+	}
+	mgrCfg.ChainSource = chainSrc
+
+	// Resolve the effective recovery lookahead once from Config or the
+	// underlying ManagerConfig so both Manager.Create and GetRecoveryInfo
+	// honor a manager-supplied window when Config.RecoveryWindow is unset.
+	if cfg.RecoveryWindow > 0 {
+		mgrCfg.RecoveryWindow = cfg.RecoveryWindow
+	} else {
+		cfg.RecoveryWindow = mgrCfg.RecoveryWindow
+	}
+	if mgrCfg.Backend == base.DBBackendKVDB &&
+		len(mgrCfg.KVDBPubPassphrase) == 0 {
+
+		mgrCfg.KVDBPubPassphrase = pubPass
+	}
+
+	var (
+		mgr = cfg.Manager
+		w   = cfg.Wallet
+		err error
+	)
+	cleanupOwned := func() {
+		if cfg.Wallet != nil {
+			return
+		}
+		if mgr != nil {
+			_ = mgr.Stop()
+		}
+		chainSrc.Stop()
+		chainSrc.WaitForShutdown()
+	}
+
+	if w == nil {
+		var opened *base.Wallet
+		mgr, opened, err = openOrCreateManagedWallet(
+			ctx, &cfg, mgrCfg, chainSrc, pubPass, cfg.PrivatePass,
 		)
 		if err != nil {
 			return nil, err
 		}
-		walletExists, err := loader.WalletExists()
-		if err != nil {
-			return nil, err
-		}
+		w = opened
+	}
 
-		if !walletExists {
-			// Wallet has never been created, perform initial
-			// set up.
-			wallet, err = loader.CreateNewWallet(
-				pubPass, cfg.PrivatePass, cfg.HdSeed,
-				cfg.Birthday,
-			)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			// Wallet has been created and been initialized at
-			// this point, open it along with all the required DB
-			// namespaces, and the DB itself.
-			wallet, err = loader.OpenExistingWallet(pubPass, false)
-			if err != nil {
-				return nil, err
-			}
-		}
+	// Enforce watch-only custody consistency before returning BtcWallet.
+	if w.IsWatchOnly() && !cfg.WatchOnly {
+		cleanupOwned()
+		return nil, fmt.Errorf("wallet is watch-only but we expect " +
+			"it not to be; check if remote signing was disabled " +
+			"by accident")
 	}
 
 	finalWallet := &BtcWallet{
 		cfg:           &cfg,
-		wallet:        wallet,
-		db:            wallet.Database(),
-		chain:         cfg.ChainSource,
+		wallet:        w,
+		manager:       mgr,
+		backend:       mgrCfg.Backend,
+		chain:         chainSrc,
 		netParams:     cfg.NetParams,
 		chainKeyScope: chainKeyScope,
 		blockCache:    blockCache,
@@ -208,6 +259,64 @@ func New(cfg Config, blockCache *blockcache.BlockCache) (*BtcWallet, error) {
 	)
 
 	return finalWallet, nil
+}
+
+// openOrCreateManagedWallet starts the supplied chain source, initializes a
+// wallet.Manager, and opens the existing wallet or creates a new one when the
+// caller did not inject a pre-opened Wallet.
+func openOrCreateManagedWallet(ctx context.Context, cfg *Config,
+	mgrCfg base.ManagerConfig, chainSrc chain.Interface, pubPass,
+	privPass []byte) (*base.Manager, *base.Wallet, error) {
+
+	if err := chainSrc.Start(ctx); err != nil {
+		return nil, nil, err
+	}
+	stopChain := func() {
+		chainSrc.Stop()
+		chainSrc.WaitForShutdown()
+	}
+
+	mgr, err := base.NewManager(ctx, mgrCfg)
+	if err != nil {
+		stopChain()
+
+		return nil, nil, err
+	}
+
+	wallets, err := mgr.Start(ctx)
+	if err != nil {
+		stopChain()
+
+		return nil, nil, err
+	}
+
+	if len(wallets) > 0 {
+		return mgr, wallets[0], nil
+	}
+
+	recWin := cfg.RecoveryWindow
+	createParams := base.CreateWalletParams{
+		Name:              DefaultWalletName,
+		Mode:              base.ModeGenSeed,
+		RecoveryWindow:    &recWin,
+		Birthday:          cfg.Birthday,
+		PubPassphrase:     pubPass,
+		PrivatePassphrase: privPass,
+	}
+	if len(cfg.HdSeed) > 0 {
+		createParams.Mode = base.ModeImportSeed
+		createParams.Seed = cfg.HdSeed
+	}
+
+	w, err := mgr.Create(createParams)
+	if err != nil {
+		_ = mgr.Stop()
+		stopChain()
+
+		return nil, nil, err
+	}
+
+	return mgr, w, nil
 }
 
 // loaderCfg holds optional wallet loader configuration.
@@ -365,40 +474,23 @@ func (b *BtcWallet) ensureChainAccount(ctx context.Context,
 	)
 }
 
-// Start initializes the underlying rpc connection, the wallet itself, and
-// begins syncing to the current available blockchain state.
+// Start unlocks spendable wallets and ensures default on-chain key scopes are
+// initialized while deferring full purpose-1017 key-family creation to
+// on-demand lookups or account listings.
 //
 // This is a part of the WalletController interface.
 func (b *BtcWallet) Start() error {
-	// Is the wallet (according to its database) currently watch-only
-	// already? If it is, we won't need to convert it later.
-	walletIsWatchOnly := b.wallet.AddrManager().WatchOnly()
+	ctx := context.Background()
 
-	// If the wallet is watch-only, but we don't expect it to be, then we
-	// are in an unexpected state and cannot continue.
-	if walletIsWatchOnly && !b.cfg.WatchOnly {
-		return fmt.Errorf("wallet is watch-only but we expect it " +
-			"not to be; check if remote signing was disabled by " +
-			"accident")
-	}
-
-	// We'll start by unlocking the wallet and ensuring that the KeyScope:
-	// (1017, 1) exists within the internal waddrmgr. We'll need this in
-	// order to properly generate the keys required for signing various
-	// contracts. If this is a watch-only wallet, we don't have any private
-	// keys and therefore unlocking is not necessary.
-	// Start the legacy wallet locker before UnlockDeprecated
-	// so freshly created wallets can service the unlock request.
-	b.wallet.StartDeprecated()
-
-	if !walletIsWatchOnly {
-		if err := b.wallet.UnlockDeprecated(b.cfg.PrivatePass, nil); err != nil {
+	if !b.wallet.IsWatchOnly() {
+		err := b.wallet.Unlock(ctx, base.UnlockRequest{
+			Passphrase: b.cfg.PrivatePass,
+			Timeout:    -1,
+		})
+		if err != nil && !errors.Is(err, base.ErrVaultUnlocked) {
 			return err
 		}
 
-		// If the wallet isn't about to be converted, we need to inform
-		// the user that this wallet still contains all private key
-		// material and that they need to migrate the existing wallet.
 		if b.cfg.WatchOnly && !b.cfg.MigrateWatchOnly {
 			log.Warnf("Wallet is expected to be in watch-only " +
 				"mode but hasn't been migrated to watch-only " +
@@ -406,39 +498,31 @@ func (b *BtcWallet) Start() error {
 				"consider turning on the watch-only wallet " +
 				"migration in remote signing mode")
 		}
-	}
 
-	// Initialize default scopes for a spendable wallet here. The legacy
-	// start path remains active until daemon callers supply ManagerConfig.
-	if !walletIsWatchOnly {
-		if err := ensureDefaultScopes(context.Background(), b.wallet); err != nil {
+		if err := ensureDefaultScopes(ctx, b.wallet); err != nil {
 			return err
 		}
 	}
 
-	// Establish an RPC connection in addition to starting the goroutines
-	// in the underlying wallet.
-	if err := b.chain.Start(context.Background()); err != nil {
-		return err
-	}
-
-	// Pass the rpc client into the wallet so it can sync up to the
-	// current main chain.
-	b.wallet.SynchronizeRPC(b.chain)
-
 	return nil
 }
 
-// Stop signals the wallet for shutdown. Shutdown may entail closing
-// any active sockets, database handles, stopping goroutines, etc.
+// Stop signals the wallet manager for shutdown and stops any chain source owned
+// directly by BtcWallet.
 //
 // This is a part of the WalletController interface.
 func (b *BtcWallet) Stop() error {
-	b.wallet.StopDeprecated()
+	if b.manager != nil {
+		err := b.manager.Stop()
+		if err != nil && !errors.Is(err, base.ErrManagerStopped) {
+			return err
+		}
+	}
 
-	b.wallet.WaitForShutdown()
-
-	b.chain.Stop()
+	if b.cfg.Wallet == nil {
+		b.chain.Stop()
+		b.chain.WaitForShutdown()
+	}
 
 	return nil
 }
@@ -532,6 +616,13 @@ func (b *BtcWallet) keyScopeForAccountAddr(accountName string,
 	}
 
 	return addrKeyScope, accountNumber, nil
+}
+
+// isKVDBBackend reports whether the managed wallet uses the legacy KVDB
+// backend, whose behavior differs from native SQL on address allocation and
+// imported account metadata.
+func (b *BtcWallet) isKVDBBackend() bool {
+	return b.backend == base.DBBackendKVDB
 }
 
 // NewAddress returns the next external or internal address for the wallet
@@ -678,15 +769,16 @@ func (b *BtcWallet) listAccountsByScope(ctx context.Context,
 		res = append(res, &acctCopy)
 	}
 
-	// The scoped KVDB listing leaves out the reserved imported account.
-	importedAcct, err := b.wallet.GetAccount(
-		ctx, keyScope, waddrmgr.ImportedAddrAccountName,
-	)
-	if err != nil && !keychain.IsAccountNotFoundErr(err) {
-		return nil, err
-	}
-	if importedAcct != nil {
-		res = append(res, importedAcct)
+	if b.isKVDBBackend() {
+		importedAcct, err := b.wallet.GetAccount(
+			ctx, keyScope, waddrmgr.ImportedAddrAccountName,
+		)
+		if err != nil && !keychain.IsAccountNotFoundErr(err) {
+			return nil, err
+		}
+		if importedAcct != nil {
+			res = append(res, importedAcct)
+		}
 	}
 
 	return res, nil

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"math"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -79,21 +80,24 @@ func derivePrivKeyByBIP32PathForTest(w *BtcWallet,
 	return privKey, nil
 }
 
-// newSQLiteUnitTestWallet creates and starts an unlocked unit-test BtcWallet
-// in t.TempDir() using MockChain for fast unit tests.
+// newSQLiteUnitTestWallet creates and starts an unlocked SQLite-backed
+// BtcWallet in t.TempDir() using MockChain for fast unit tests.
 func newSQLiteUnitTestWallet(t *testing.T) *BtcWallet {
 	t.Helper()
 
 	params := &chaincfg.RegressionNetParams
 	chainSrc := newGenesisMockChain(t)
-	loaderOpt := LoaderWithLocalWalletDB(t.TempDir(), false, time.Minute)
+	mgrCfg := wallet.ManagerConfig{
+		Backend:    wallet.DBBackendSQLite,
+		DataSource: filepath.Join(t.TempDir(), "wallet.sqlite"),
+	}
 	cfg := Config{
 		PrivatePass:   []byte("unit-test-pass"),
 		HdSeed:        seedBytes,
 		NetParams:     params,
 		CoinType:      params.HDCoinType,
 		ChainSource:   chainSrc,
-		LoaderOptions: []LoaderOption{loaderOpt},
+		ManagerConfig: &mgrCfg,
 	}
 
 	w, err := New(cfg, blockcache.NewBlockCache(1024))
@@ -588,6 +592,13 @@ func TestFetchTxSuccess(t *testing.T) {
 	existingTx.AddTxOut(wire.NewTxOut(10_000, pkScript))
 	txHash := existingTx.TxHash()
 
+	var rawTx bytes.Buffer
+	require.NoError(t, existingTx.Serialize(&rawTx))
+
+	canonicalTx := wire.NewMsgTx(2)
+	err = canonicalTx.Deserialize(bytes.NewReader(rawTx.Bytes()))
+	require.NoError(t, err)
+
 	acceptResults := []*btcjson.TestMempoolAcceptResult{{
 		Txid:    txHash.String(),
 		Allowed: true,
@@ -599,14 +610,16 @@ func TestFetchTxSuccess(t *testing.T) {
 		existingTx, false,
 	).Return(&txHash, nil).Once()
 
+	// Allow optional startup rebroadcast of the DB-deserialized unmined
+	// tx if syncer enters live mode after PublishTransaction.
+	mockChain.On("TestMempoolAccept",
+		[]*wire.MsgTx{canonicalTx}, float64(0),
+	).Return(acceptResults, nil).Maybe()
+	mockChain.On("SendRawTransaction",
+		canonicalTx, false,
+	).Return(&txHash, nil).Maybe()
+
 	require.NoError(t, w.PublishTransaction(existingTx, ""))
-
-	var rawTx bytes.Buffer
-	require.NoError(t, existingTx.Serialize(&rawTx))
-
-	canonicalTx := wire.NewMsgTx(2)
-	err = canonicalTx.Deserialize(bytes.NewReader(rawTx.Bytes()))
-	require.NoError(t, err)
 
 	testCases := []struct {
 		name   string
@@ -646,16 +659,16 @@ func TestFetchTxSuccess(t *testing.T) {
 func TestFetchTxError(t *testing.T) {
 	t.Parallel()
 
-	// Create a wallet and close its underlying database so FetchTx hits a
-	// storage failure rather than a missing-tx result.
+	// Create a wallet and stop its manager so FetchTx hits a stopped-wallet
+	// failure rather than a missing-tx result.
 	w := newSQLiteUnitTestWallet(t)
-	require.NoError(t, w.db.Close())
+	require.NoError(t, w.manager.Stop())
 
-	// Query FetchTx against the closed wallet database to trigger the
+	// Query FetchTx against the stopped wallet manager to trigger the
 	// backend error path.
 	gotTx, err := w.FetchTx(chainhash.Hash{0xbb})
 
-	// Verify FetchTx returns a nil tx alongside a non-nil backend error.
+	// Verify FetchTx returns a nil tx alongside wallet.ErrWalletStopped.
 	require.Nil(t, gotTx)
-	require.Error(t, err)
+	require.ErrorIs(t, err, wallet.ErrWalletStopped)
 }
