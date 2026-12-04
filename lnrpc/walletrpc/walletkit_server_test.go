@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -26,10 +27,12 @@ import (
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wtxmgr"
+	"github.com/lightningnetwork/lnd/chainreg"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lntest/mock"
 	"github.com/lightningnetwork/lnd/lnwallet"
+	"github.com/lightningnetwork/lnd/lnwallet/btcwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/lnwallet/chanfunding"
 	testifymock "github.com/stretchr/testify/mock"
@@ -1658,4 +1661,40 @@ func TestSignMessageWithAddrError(t *testing.T) {
 		require.Nil(t, resp)
 		require.ErrorIs(t, rpcErr, signErr)
 	})
+}
+
+// TestListAccountsSkipsLegacyImportedScope tests listing with a BIP-44 key.
+func TestListAccountsSkipsLegacyImportedScope(t *testing.T) {
+	// Arrange: Open a KVDB wallet and import the same key under the
+	// legacy P2PKH and supported P2WPKH address types.
+	params := &chaincfg.RegressionNetParams
+	w, err := btcwallet.New(btcwallet.Config{
+		NetParams: params,
+		ChainSource: &chainreg.NoChainSource{
+			GenesisHash:   params.GenesisHash,
+			BestBlockTime: params.GenesisBlock.Header.Timestamp,
+		},
+		ManagerConfig: &wallet.ManagerConfig{
+			Backend:    wallet.DBBackendKVDB,
+			DataSource: filepath.Join(t.TempDir(), "wallet.db"),
+		},
+	}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, w.Stop()) })
+	require.NoError(t, w.Start())
+	_, pubKey := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{1}, 32))
+	require.NoError(t, w.ImportPublicKey(pubKey, waddrmgr.PubKeyHash))
+	require.NoError(t, w.ImportPublicKey(pubKey, waddrmgr.WitnessPubKey))
+
+	// Act: Exercise controller selection and RPC account marshalling.
+	server := &WalletKit{cfg: &Config{Wallet: w, ChainParams: params}}
+	resp, err := server.ListAccounts(t.Context(), &ListAccountsRequest{
+		Name: waddrmgr.ImportedAddrAccountName,
+	})
+
+	// Assert: Only the supported imported account reaches WalletKit.
+	require.NoError(t, err)
+	require.Len(t, resp.Accounts, 1)
+	addrType := resp.Accounts[0].AddressType
+	require.Equal(t, AddressType_WITNESS_PUBKEY_HASH, addrType)
 }
