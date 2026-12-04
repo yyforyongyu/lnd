@@ -41,6 +41,7 @@ import (
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/labels"
+	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lntest/unittest"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/btcwallet"
@@ -3280,8 +3281,10 @@ func TestLightningWallet(t *testing.T, targetBackEnd string) {
 				continue
 			}
 
-			if !runTests(t, walletDriver, backEnd, miningNode,
-				rpcConfig, chainNotifier) {
+			if !runTests(
+				t, walletDriver, backEnd, miningNode,
+				rpcConfig, chainNotifier,
+			) {
 
 				return
 			}
@@ -3450,6 +3453,13 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 			t.Fatalf("unknown chain driver: %v", backEnd)
 		}
 
+		aliceMgrCfg, _ := lncfg.ResolveBoltWalletConfig(
+			tempTestDirAlice, nil,
+		)
+		bobMgrCfg, _ := lncfg.ResolveBoltWalletConfig(
+			tempTestDirBob, nil,
+		)
+
 		aliceSeed := sha256.New()
 		aliceSeed.Write([]byte(backEnd))
 		aliceSeed.Write(aliceHDSeed[:])
@@ -3463,11 +3473,7 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 			CoinType:    keychain.CoinTypeTestnet,
 			// wallet starts in recovery mode
 			RecoveryWindow: 2,
-			LoaderOptions: []btcwallet.LoaderOption{
-				btcwallet.LoaderWithLocalWalletDB(
-					tempTestDirAlice, false, time.Minute,
-				),
-			},
+			ManagerConfig:  &aliceMgrCfg,
 		}
 		aliceWalletController, err = walletDriver.New(
 			aliceWalletConfig, blockCache,
@@ -3496,11 +3502,7 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 			CoinType:    keychain.CoinTypeTestnet,
 			// wallet starts without recovery mode
 			RecoveryWindow: 0,
-			LoaderOptions: []btcwallet.LoaderOption{
-				btcwallet.LoaderWithLocalWalletDB(
-					tempTestDirBob, false, time.Minute,
-				),
-			},
+			ManagerConfig:  &bobMgrCfg,
 		}
 		bobWalletController, err = walletDriver.New(
 			bobWalletConfig, blockCache,
@@ -3540,8 +3542,8 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 	assertProperBalance(t, bob, 1, 80)
 	require.NoError(t, waitForWalletSync(miningNode, alice))
 
-	// Execute every test, clearing possibly mutated
-	// wallet state after each step.
+	// Execute every test, clearing possibly mutated wallet state
+	// after each step.
 	for _, walletTest := range walletTests {
 
 		testName := fmt.Sprintf("%v/%v:%v", walletType, backEnd,
