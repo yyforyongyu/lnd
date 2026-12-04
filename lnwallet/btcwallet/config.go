@@ -10,6 +10,12 @@ import (
 	"github.com/btcsuite/btcwallet/wallet"
 )
 
+const (
+	// DefaultWalletName is the durable wallet name used by lnd for its
+	// managed btcwallet instance.
+	DefaultWalletName = "default"
+)
+
 var (
 	// defaultPubPassphrase is the default public wallet passphrase which is
 	// used when the user indicates they do not want additional protection
@@ -64,6 +70,15 @@ type Config struct {
 	// encrypted at all, in which case it should be attempted to be loaded
 	// normally when creating the BtcWallet.
 	Wallet *wallet.Wallet
+
+	// Manager is the active wallet.Manager owning Wallet when startup has
+	// already initialized managed wallet storage.
+	Manager *wallet.Manager
+
+	// ManagerConfig describes the storage backend and runtime configuration
+	// for constructing a wallet.Manager when Manager is nil or needs to be
+	// restarted during watch-only KVDB migration.
+	ManagerConfig *wallet.ManagerConfig
 
 	// LoaderOptions holds functional wallet db loader options.
 	LoaderOptions []LoaderOption

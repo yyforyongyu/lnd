@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"math"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -317,7 +318,10 @@ func newTestWallet(t *testing.T, netParams *chaincfg.Params,
 
 	chainBackend, miner := getChainBackend(t, netParams)
 
-	loaderOpt := LoaderWithLocalWalletDB(t.TempDir(), false, time.Minute)
+	mgrCfg := base.ManagerConfig{
+		Backend:    base.DBBackendSQLite,
+		DataSource: filepath.Join(t.TempDir(), "wallet.sqlite"),
+	}
 	config := Config{
 		PrivatePass: []byte("some-pass"),
 		HdSeed:      seedBytes,
@@ -326,24 +330,17 @@ func newTestWallet(t *testing.T, netParams *chaincfg.Params,
 		ChainSource: chainBackend,
 		// wallet starts in recovery mode
 		RecoveryWindow: 2,
-		LoaderOptions:  []LoaderOption{loaderOpt},
+		ManagerConfig:  &mgrCfg,
 	}
 	blockCache := blockcache.NewBlockCache(10000)
 	w, err := New(config, blockCache)
-	if err != nil {
-		t.Fatalf("creating wallet failed: %v", err)
-	}
-
-	err = w.Start()
-	if err != nil {
-		t.Fatalf("starting wallet failed: %v", err)
-	}
-
-	// Ensure the started wallet and its background goroutines are stopped
-	// cleanly before the test miner tears down.
+	require.NoError(t, err, "creating wallet failed")
 	t.Cleanup(func() {
 		require.NoError(t, w.Stop())
 	})
+
+	err = w.Start()
+	require.NoError(t, err, "starting wallet failed")
 
 	return w, miner
 }
