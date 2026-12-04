@@ -60,14 +60,6 @@ const (
 )
 
 var (
-	// lightningAddrSchema is the scope addr schema for all keys that we
-	// derive. We'll treat them all as p2wkh addresses, as atm we must
-	// specify a particular type.
-	lightningAddrSchema = waddrmgr.ScopeAddrSchema{
-		ExternalAddrType: waddrmgr.WitnessPubKey,
-		InternalAddrType: waddrmgr.WitnessPubKey,
-	}
-
 	// LndDefaultKeyScopes is the list of default key scopes that lnd adds
 	// to its wallet.
 	LndDefaultKeyScopes = []waddrmgr.KeyScope{
@@ -332,6 +324,34 @@ func (b *BtcWallet) InternalWallet() ManagedWallet {
 	return b.wallet
 }
 
+// ensureDefaultScopes ensures that each default on-chain key scope has its
+// account-0 "default" account initialized on spendable wallets.
+func ensureDefaultScopes(ctx context.Context, w base.AccountManager) error {
+	acctZero := base.AccountNumber(defaultAccount)
+	for _, scope := range LndDefaultKeyScopes {
+		_, err := w.GetAccount(ctx, scope, lnwallet.DefaultAccountName)
+		if err == nil {
+			continue
+		}
+		if !keychain.IsAccountNotFoundErr(err) {
+			return err
+		}
+
+		schema := waddrmgr.ScopeAddrMap[scope]
+		_, err = w.NewAccount(ctx, base.NewAccountParams{
+			Scope:         scope,
+			AddrSchema:    &schema,
+			Name:          lnwallet.DefaultAccountName,
+			AccountNumber: &acctZero,
+		})
+		if err != nil && !errors.Is(err, base.ErrAccountAlreadyExists) {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // ensureChainAccount creates a missing purpose-1017 account on demand under
 // accountMtx when a spendable wallet encounters an uninitialized custom family.
 func (b *BtcWallet) ensureChainAccount(ctx context.Context,
@@ -388,58 +408,12 @@ func (b *BtcWallet) Start() error {
 		}
 	}
 
-	// Because we might add new "default" key scopes over time, they are
-	// created correctly for new wallets. Existing wallets don't
-	// automatically add them, we need to do that manually now.
-	for _, scope := range LndDefaultKeyScopes {
-		_, err := b.wallet.AddrManager().FetchScopedKeyManager(scope)
-		if waddrmgr.IsError(err, waddrmgr.ErrScopeNotFound) {
-			// The default scope wasn't found, that probably means
-			// it was added recently and older wallets don't know it
-			// yet. Let's add it now.
-			addrSchema := waddrmgr.ScopeAddrMap[scope]
-			_, err := b.wallet.AddScopeManager(scope, addrSchema)
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	scope, err := b.wallet.AddrManager().FetchScopedKeyManager(
-		b.chainKeyScope,
-	)
-	if err != nil {
-		// If the scope hasn't yet been created (it wouldn't been
-		// loaded by default if it was), then we'll manually create the
-		// scope for the first time ourselves.
-		manager, err := b.wallet.AddScopeManager(
-			b.chainKeyScope, lightningAddrSchema,
-		)
-		if err != nil {
+	// Initialize default scopes for a spendable wallet here. The legacy
+	// start path remains active until daemon callers supply ManagerConfig.
+	if !walletIsWatchOnly {
+		if err := ensureDefaultScopes(context.Background(), b.wallet); err != nil {
 			return err
 		}
-
-		scope = manager
-	}
-
-	scopedMgr, ok := scope.(*waddrmgr.ScopedKeyManager)
-	if !ok {
-		return fmt.Errorf("unexpected scope manager type %T", scope)
-	}
-
-	// If the wallet is not watch-only atm, and the user wants to migrate it
-	// to watch-only, we will set `convertToWatchOnly` to true so the wallet
-	// accounts are created and converted.
-	convertToWatchOnly := !walletIsWatchOnly && b.cfg.WatchOnly &&
-		b.cfg.MigrateWatchOnly
-
-	// Now that the wallet is unlocked, we'll go ahead and make sure we
-	// create accounts for all the key families we're going to use. This
-	// will make it possible to list all the account/family xpubs in the
-	// wallet list RPC.
-	err = b.wallet.InitAccounts(scopedMgr, convertToWatchOnly, 255)
-	if err != nil {
-		return err
 	}
 
 	// Establish an RPC connection in addition to starting the goroutines
