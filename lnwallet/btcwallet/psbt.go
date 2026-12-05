@@ -172,6 +172,12 @@ func (b *BtcWallet) FundPsbt(packet *psbt.Packet, minConfs int32,
 		return 0, err
 	}
 
+	// Keep the caller's packet intact if the remaining origin lookup fails.
+	err = b.populateFundedOrigins(result.Packet, result.ChangeIndex)
+	if err != nil {
+		return 0, err
+	}
+
 	*packet = *result.Packet
 
 	return result.ChangeIndex, nil
@@ -703,6 +709,45 @@ func (b *BtcWallet) populateMissingInputDerivations(packet *psbt.Packet) {
 			in.RedeemScript = scriptInfo.RedeemScript
 		}
 	}
+}
+
+// populateFundedOrigins completes root origins for named XPub
+// children. Funding already supplies spend metadata such as redeem scripts
+// and Taproot internal keys, even when it lacks the root origin.
+func (b *BtcWallet) populateFundedOrigins(packet *psbt.Packet,
+	changeIndex int32) error {
+
+	b.populateMissingInputDerivations(packet)
+
+	if changeIndex < 0 {
+		return nil
+	}
+
+	out := &packet.Outputs[changeIndex]
+	if len(out.Bip32Derivation) > 0 || len(out.TaprootBip32Derivation) > 0 {
+		return nil
+	}
+
+	txOut := packet.UnsignedTx.TxOut[changeIndex]
+	info, err := b.ScriptForOutput(txOut)
+	if err != nil {
+		return err
+	}
+	if info.Derivation == nil {
+		return nil
+	}
+
+	bip32, tr, _, err := Bip32DerivationFromAddress(&info.AddressInfo)
+	if err != nil {
+		return err
+	}
+
+	out.Bip32Derivation = []*psbt.Bip32Derivation{bip32}
+	if txscript.IsPayToTaproot(txOut.PkScript) {
+		out.TaprootBip32Derivation = []*psbt.TaprootBip32Derivation{tr}
+	}
+
+	return nil
 }
 
 // FinalizePsbt expects a partial transaction with all inputs and outputs fully
