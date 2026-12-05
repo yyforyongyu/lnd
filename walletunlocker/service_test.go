@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -730,4 +731,73 @@ func assertPasswordChanged(t *testing.T, testDir string, newPassword []byte) {
 	// Close the db once done.
 	require.NoError(t, store.Close())
 	require.NoError(t, store.Backend.Close())
+}
+
+// TestNativeSQLiteInitAndUnlockSuccess verifies pre-unlock native SQLite
+// wallet discovery, initialization, cleanup, and recovery-window unlock.
+func TestNativeSQLiteInitAndUnlockSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Configure a fresh native SQLite ManagerConfig and an
+	// aezeed cipher seed on a test UnlockerService.
+	walletDir := t.TempDir()
+	mgrCfg := wallet.ManagerConfig{
+		Backend: wallet.DBBackendSQLite,
+		DataSource: filepath.Join(
+			walletDir, lncfg.SqliteWalletDBName,
+		),
+		ChainParams: *testNetParams,
+		ChainSource: &chainreg.NoChainSource{
+			BestBlockTime: time.Now(),
+			GenesisHash:   testNetParams.GenesisHash,
+		},
+	}
+
+	service := walletunlocker.New(testNetParams, nil, false)
+	service.SetManagerConfig(mgrCfg)
+
+	exists, err := service.WalletExists()
+	require.NoError(t, err)
+	require.False(t, exists)
+
+	seed, err := aezeed.New(
+		aezeed.CipherSeedVersion, &testEntropy, time.Now(),
+	)
+	require.NoError(t, err)
+
+	initMsg := &walletunlocker.WalletInitMsg{
+		Passphrase:     testPassword,
+		WalletSeed:     seed,
+		RecoveryWindow: testRecoveryWindow,
+	}
+
+	// Act: Initialize the SQLite wallet via CreateInitializedWallet,
+	// unload it, discover the existing wallet, and unlock with a
+	// recovery window.
+	ctx := t.Context()
+	initMgr, initWallet, _, unloadInit, err := service.
+		CreateInitializedWallet(ctx, initMsg, false)
+	require.NoError(t, err)
+	require.NotNil(t, initMgr)
+	require.NotNil(t, initWallet)
+	require.NoError(t, unloadInit())
+
+	reopenSvc := walletunlocker.New(testNetParams, nil, false)
+	reopenSvc.SetManagerConfig(mgrCfg)
+
+	reopenExists, err := reopenSvc.WalletExists()
+	require.NoError(t, err)
+	require.True(t, reopenExists)
+
+	mgr, w, rewind, unloadFn, err := reopenSvc.LoadAndUnlockManaged(
+		testPassword, testPassword, testRecoveryWindow,
+	)
+
+	// Assert: Verify unlocked SQL wallet, recovery rewind signal, and
+	// clean Manager shutdown.
+	require.NoError(t, err)
+	require.NotNil(t, mgr)
+	require.NotNil(t, w)
+	require.True(t, rewind)
+	require.NoError(t, unloadFn())
 }
