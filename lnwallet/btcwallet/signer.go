@@ -90,11 +90,25 @@ func (b *BtcWallet) FetchDerivationInfo(
 
 	ctx := context.Background()
 	deriv, err := b.wallet.GetDerivationInfo(ctx, addrs[0])
-	if err != nil {
+	if err == nil {
+		return deriv, nil
+	}
+	if !errors.Is(err, base.ErrDerivationPathNotFound) {
 		return nil, err
 	}
 
-	return deriv, nil
+	// A named child may lack the account index in wallet storage.
+	info, infoErr := b.AddressInfo(addrs[0])
+	if infoErr != nil {
+		return nil, infoErr
+	}
+
+	bip32Deriv, _, _, derivErr := Bip32DerivationFromAddress(info)
+	if derivErr != nil {
+		return nil, err
+	}
+
+	return bip32Deriv, nil
 }
 
 // ScriptForOutput returns the address, witness program and redeem script for a
@@ -109,6 +123,10 @@ func (b *BtcWallet) ScriptForOutput(output *wire.TxOut) (
 
 	ctx := context.Background()
 	info, err := b.wallet.ScriptForOutput(ctx, *output)
+	if err != nil {
+		return nil, err
+	}
+	err = b.enrichAddressDerivation(ctx, &info.AddressInfo, nil)
 	if err != nil {
 		return nil, err
 	}
