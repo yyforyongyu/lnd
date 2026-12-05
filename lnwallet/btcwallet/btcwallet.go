@@ -1000,6 +1000,18 @@ func (b *BtcWallet) ListAddresses(name string,
 		if len(listedAddrs) == 0 {
 			continue
 		}
+
+		// Only numberless children need an origin. The listed account
+		// identifies their XPub without another wallet query.
+		for i := range listedAddrs {
+			err := b.enrichAddressDerivation(
+				ctx, &listedAddrs[i], accntDetails,
+			)
+			if err != nil {
+				return nil, err
+			}
+		}
+
 		if isLndCustom {
 			sortCustomListedAddrs(listedAddrs)
 		}
