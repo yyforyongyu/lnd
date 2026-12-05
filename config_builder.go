@@ -9,7 +9,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -21,7 +20,6 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btclog/v2"
 	"github.com/btcsuite/btcwallet/chain"
-	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/walletdb"
 	proxy "github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
@@ -394,7 +392,80 @@ func (d *DefaultWalletImpl) BuildWalletConfig(ctx context.Context,
 	// this information.
 	walletInitParams.Birthday = time.Now()
 
-	d.pwService.SetLoaderOpts([]btcwallet.LoaderOption{dbs.WalletDB})
+	// Create and start the chain backend before constructing any wallet
+	// Manager so initial birthday and watch setup can query the chain
+	// source, and register LIFO teardown so Manager stops before
+	// ChainSource.Stop().
+	chainControlCfg := &chainreg.Config{
+		Bitcoin:                     d.cfg.Bitcoin,
+		HeightHintCacheQueryDisable: d.cfg.HeightHintCacheQueryDisable,
+		NeutrinoMode:                d.cfg.NeutrinoMode,
+		BitcoindMode:                d.cfg.BitcoindMode,
+		BtcdMode:                    d.cfg.BtcdMode,
+		HeightHintDB:                dbs.HeightHintDB,
+		ChanStateDB:                 dbs.ChanStateDB.ChannelStateDB(),
+		NeutrinoCS:                  neutrinoCS,
+		AuxLeafStore:                aux.AuxLeafStore,
+		AuxSigner:                   aux.AuxSigner,
+		ActiveNetParams:             d.cfg.ActiveNetParams,
+		FeeURL:                      d.cfg.FeeURL,
+		Fee: &lncfg.Fee{
+			URL:              d.cfg.Fee.URL,
+			MinUpdateTimeout: d.cfg.Fee.MinUpdateTimeout,
+			MaxUpdateTimeout: d.cfg.Fee.MaxUpdateTimeout,
+		},
+		Dialer: func(addr string) (net.Conn, error) {
+			return d.cfg.net.Dial(
+				"tcp", addr, d.cfg.ConnectionTimeout,
+			)
+		},
+		BlockCache:         blockCache,
+		WalletUnlockParams: &walletInitParams,
+	}
+
+	partialChainControl, pccCleanup, err := chainreg.NewPartialChainControl(
+		chainControlCfg,
+	)
+	cleanUpTasks = append(cleanUpTasks, pccCleanup)
+	if err != nil {
+		err := fmt.Errorf("unable to create partial chain control: %w",
+			err)
+		d.logger.Error(err)
+
+		return nil, nil, nil, err
+	}
+
+	if err := partialChainControl.ChainSource.Start(ctx); err != nil {
+		err := fmt.Errorf("unable to start chain source: %w", err)
+		d.logger.Error(err)
+
+		return nil, nil, nil, err
+	}
+	cleanUpTasks = append(cleanUpTasks, func() {
+		partialChainControl.ChainSource.Stop()
+		partialChainControl.ChainSource.WaitForShutdown()
+	})
+
+	mgrCfg := dbs.WalletDBCfg
+	mgrCfg.ChainParams = *d.cfg.ActiveNetParams.Params
+	mgrCfg.ChainSource = partialChainControl.ChainSource
+	if d.cfg.Bitcoin.SigNet {
+		mgrCfg.SignetChallengeDigest = d.cfg.ActiveNetParams.
+			SignetChallengeDigest
+	}
+
+	var activeMgr *wallet.Manager
+	cleanUpTasks = append(cleanUpTasks, func() {
+		if activeMgr == nil {
+			return
+		}
+		err := activeMgr.Stop()
+		if err != nil && !errors.Is(err, wallet.ErrManagerStopped) {
+			d.logger.Errorf("Could not unload wallet: %v", err)
+		}
+	})
+
+	d.pwService.SetManagerConfig(mgrCfg)
 	d.pwService.SetMacaroonDB(dbs.MacaroonDB)
 	walletExists, err := d.pwService.WalletExists()
 	if err != nil {
@@ -425,8 +496,35 @@ func (d *DefaultWalletImpl) BuildWalletConfig(ctx context.Context,
 	switch {
 	// No seed backup means we're also using the default password.
 	case d.cfg.NoSeedBackup:
-		// We continue normally, the default password has already been
-		// set above.
+		if walletExists {
+			mgr, w, resetTxns, unloadFn, err :=
+				d.pwService.LoadAndUnlockManaged(
+					publicWalletPw, privateWalletPw, 0,
+				)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("error "+
+					"unlocking default wallet: %w", err)
+			}
+			activeMgr = mgr
+			walletInitParams.Manager = mgr
+			walletInitParams.Wallet = w
+			walletInitParams.ResetWalletTransactions = resetTxns
+			walletInitParams.UnloadWallet = unloadFn
+		} else {
+			mgr, w, unloadFn, err :=
+				d.pwService.CreateDefaultWallet(
+					ctx, publicWalletPw, privateWalletPw,
+					walletInitParams.Birthday,
+				)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("error "+
+					"creating default wallet: %w", err)
+			}
+			activeMgr = mgr
+			walletInitParams.Manager = mgr
+			walletInitParams.Wallet = w
+			walletInitParams.UnloadWallet = unloadFn
+		}
 
 	// A password for unlocking is provided in a file.
 	case d.cfg.WalletUnlockPasswordFile != "" && walletExists:
@@ -446,24 +544,19 @@ func (d *DefaultWalletImpl) BuildWalletConfig(ctx context.Context,
 
 		// We have the password now, we can ask the unlocker service to
 		// do the unlock for us.
-		unlockedWallet, unloadWalletFn, err := d.pwService.LoadAndUnlock(
-			pwBytes, 0,
-		)
+		mgr, unlockedWallet, resetTxns, unloadWalletFn, err :=
+			d.pwService.LoadAndUnlockManaged(pwBytes, pwBytes, 0)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("error unlocking "+
 				"wallet with password from file: %v", err)
 		}
 
-		cleanUpTasks = append(cleanUpTasks, func() {
-			if err := unloadWalletFn(); err != nil {
-				d.logger.Errorf("Could not unload wallet: %v",
-					err)
-			}
-		})
-
+		activeMgr = mgr
 		privateWalletPw = pwBytes
 		publicWalletPw = pwBytes
+		walletInitParams.Manager = mgr
 		walletInitParams.Wallet = unlockedWallet
+		walletInitParams.ResetWalletTransactions = resetTxns
 		walletInitParams.UnloadWallet = unloadWalletFn
 
 	// If none of the automatic startup options are selected, we fall back
@@ -475,7 +568,7 @@ func (d *DefaultWalletImpl) BuildWalletConfig(ctx context.Context,
 		}
 
 		params, err := waitForWalletPassword(
-			d.cfg, d.pwService, []btcwallet.LoaderOption{dbs.WalletDB},
+			ctx, d.cfg, d.pwService,
 			d.interceptor.ShutdownChannel(),
 		)
 		if err != nil {
@@ -486,14 +579,9 @@ func (d *DefaultWalletImpl) BuildWalletConfig(ctx context.Context,
 		}
 
 		walletInitParams = *params
+		activeMgr = walletInitParams.Manager
 		privateWalletPw = walletInitParams.Password
 		publicWalletPw = walletInitParams.Password
-		cleanUpTasks = append(cleanUpTasks, func() {
-			if err := walletInitParams.UnloadWallet(); err != nil {
-				d.logger.Errorf("Could not unload wallet: %v",
-					err)
-			}
-		})
 
 		if walletInitParams.RecoveryWindow > 0 {
 			d.logger.Infof("Wallet recovery mode enabled with "+
@@ -636,54 +724,6 @@ func (d *DefaultWalletImpl) BuildWalletConfig(ctx context.Context,
 		}
 	}
 
-	// With the information parsed from the configuration, create valid
-	// instances of the pertinent interfaces required to operate the
-	// Lightning Network Daemon.
-	//
-	// When we create the chain control, we need storage for the height
-	// hints and also the wallet itself, for these two we want them to be
-	// replicated, so we'll pass in the remote channel DB instance.
-	chainControlCfg := &chainreg.Config{
-		Bitcoin:                     d.cfg.Bitcoin,
-		HeightHintCacheQueryDisable: d.cfg.HeightHintCacheQueryDisable,
-		NeutrinoMode:                d.cfg.NeutrinoMode,
-		BitcoindMode:                d.cfg.BitcoindMode,
-		BtcdMode:                    d.cfg.BtcdMode,
-		HeightHintDB:                dbs.HeightHintDB,
-		ChanStateDB:                 dbs.ChanStateDB.ChannelStateDB(),
-		NeutrinoCS:                  neutrinoCS,
-		AuxLeafStore:                aux.AuxLeafStore,
-		AuxSigner:                   aux.AuxSigner,
-		ActiveNetParams:             d.cfg.ActiveNetParams,
-		FeeURL:                      d.cfg.FeeURL,
-		Fee: &lncfg.Fee{
-			URL:              d.cfg.Fee.URL,
-			MinUpdateTimeout: d.cfg.Fee.MinUpdateTimeout,
-			MaxUpdateTimeout: d.cfg.Fee.MaxUpdateTimeout,
-		},
-		Dialer: func(addr string) (net.Conn, error) {
-			return d.cfg.net.Dial(
-				"tcp", addr, d.cfg.ConnectionTimeout,
-			)
-		},
-		BlockCache:         blockCache,
-		WalletUnlockParams: &walletInitParams,
-	}
-
-	// Let's go ahead and create the partial chain control now that is only
-	// dependent on our configuration and doesn't require any wallet
-	// specific information.
-	partialChainControl, pccCleanup, err := chainreg.NewPartialChainControl(
-		chainControlCfg,
-	)
-	cleanUpTasks = append(cleanUpTasks, pccCleanup)
-	if err != nil {
-		err := fmt.Errorf("unable to create partial chain control: %w",
-			err)
-		d.logger.Error(err)
-		return nil, nil, nil, err
-	}
-
 	walletConfig := &btcwallet.Config{
 		PrivatePass:      privateWalletPw,
 		PublicPass:       publicWalletPw,
@@ -691,11 +731,14 @@ func (d *DefaultWalletImpl) BuildWalletConfig(ctx context.Context,
 		RecoveryWindow:   walletInitParams.RecoveryWindow,
 		NetParams:        d.cfg.ActiveNetParams.Params,
 		CoinType:         d.cfg.ActiveNetParams.CoinType,
-		Wallet:           walletInitParams.Wallet,
-		LoaderOptions:    []btcwallet.LoaderOption{dbs.WalletDB},
+		Manager:          activeMgr,
+		ManagerConfig:    &mgrCfg,
 		ChainSource:      partialChainControl.ChainSource,
 		WatchOnly:        d.watchOnly,
 		MigrateWatchOnly: d.migrateWatchOnly,
+	}
+	if walletInitParams.Wallet != nil {
+		walletConfig.Wallet = walletInitParams.Wallet
 	}
 
 	// Parse coin selection strategy.
@@ -850,6 +893,7 @@ func (d *DefaultWalletImpl) BuildChainControl(
 		lnWalletConfig, walletController, partialChainControl,
 	)
 	if err != nil {
+		_ = walletController.Stop()
 		err := fmt.Errorf("unable to create chain control: %w", err)
 		d.logger.Error(err)
 		return nil, err
@@ -916,6 +960,9 @@ func (d *RPCSignerWalletImpl) BuildChainControl(
 		d.logger.Error(err)
 		return &ChainControlResult{CleanUp: cleanUp}, err
 	}
+	cleanUpTasks = append(cleanUpTasks, func() {
+		_ = walletController.Stop()
+	})
 
 	// Create the remote signer connection instance.
 	remoteSignerConn, err := rpcwallet.BuildRemoteSignerConnection(
@@ -1022,9 +1069,9 @@ type DatabaseInstances struct {
 	// configuration.
 	TowerServerDB watchtower.DB
 
-	// WalletDB is the configuration for loading the wallet database using
-	// the btcwallet's loader.
-	WalletDB btcwallet.LoaderOption
+	// WalletDBCfg is the configuration for constructing the managed wallet
+	// runtime over the active wallet database backend.
+	WalletDBCfg wallet.ManagerConfig
 
 	// NativeSQLStore holds a reference to the native SQL store that can
 	// be used for native SQL queries for tables that already support it.
@@ -1090,7 +1137,7 @@ func (d *DefaultDatabaseBuilder) BuildDatabase(
 		HeightHintDB:   databaseBackends.HeightHintDB,
 		MacaroonDB:     databaseBackends.MacaroonDB,
 		DecayedLogDB:   databaseBackends.DecayedLogDB,
-		WalletDB:       databaseBackends.WalletDB,
+		WalletDBCfg:    databaseBackends.WalletDBCfg,
 		NativeSQLStore: databaseBackends.NativeSQLStore,
 	}
 	cleanUp := func() {
@@ -1539,9 +1586,9 @@ func sqlInvoiceStoreOptions(
 
 // waitForWalletPassword blocks until a password is provided by the user to
 // this RPC server.
-func waitForWalletPassword(cfg *Config,
+func waitForWalletPassword(ctx context.Context, cfg *Config,
 	pwService *walletunlocker.UnlockerService,
-	loaderOpts []btcwallet.LoaderOption, shutdownChan <-chan struct{}) (
+	shutdownChan <-chan struct{}) (
 	*walletunlocker.WalletUnlockParams, error) {
 
 	// Wait for user to provide the password.
@@ -1550,24 +1597,10 @@ func waitForWalletPassword(cfg *Config,
 		"existing wallet, or `lncli changepassword` to change the " +
 		"password of an existing wallet and unlock it.")
 
-	// We currently don't distinguish between getting a password to be used
-	// for creation or unlocking, as a new wallet db will be created if
-	// none exists when creating the chain control.
 	select {
-	// The wallet is being created for the first time, we'll check to see
-	// if the user provided any entropy for seed creation. If so, then
-	// we'll create the wallet early to load the seed.
+	// The wallet is being created for the first time.
 	case initMsg := <-pwService.InitMsgs:
-		password := initMsg.Passphrase
 		cipherSeed := initMsg.WalletSeed
-		extendedKey := initMsg.WalletExtendedKey
-		watchOnlyAccounts := initMsg.WatchOnlyAccounts
-		recoveryWindow := initMsg.RecoveryWindow
-
-		// Before we proceed, we'll check the internal version of the
-		// seed. If it's greater than the current key derivation
-		// version, then we'll return an error as we don't understand
-		// this.
 		if cipherSeed != nil &&
 			!keychain.IsKnownVersion(cipherSeed.InternalVersion) {
 
@@ -1577,73 +1610,11 @@ func waitForWalletPassword(cfg *Config,
 				keychain.CurrentKeyDerivationVersion)
 		}
 
-		loader, err := btcwallet.NewWalletLoader(
-			cfg.ActiveNetParams.Params, recoveryWindow,
-			loaderOpts...,
-		)
+		mgr, newWallet, birthday, unloadFn, err :=
+			pwService.CreateInitializedWallet(
+				ctx, initMsg, cfg.RemoteSigner.Enable,
+			)
 		if err != nil {
-			return nil, err
-		}
-
-		// With the seed, we can now use the wallet loader to create
-		// the wallet, then pass it back to avoid unlocking it again.
-		var (
-			birthday  time.Time
-			newWallet *wallet.Wallet
-		)
-		switch {
-		// A normal cipher seed was given, use the birthday encoded in
-		// it and create the wallet from that.
-		case cipherSeed != nil:
-			birthday = cipherSeed.BirthdayTime()
-			newWallet, err = loader.CreateNewWallet(
-				password, password, cipherSeed.Entropy[:],
-				birthday,
-			)
-
-		// No seed was given, we're importing a wallet from its extended
-		// private key.
-		case extendedKey != nil:
-			birthday = initMsg.ExtendedKeyBirthday
-			newWallet, err = loader.CreateNewWalletExtendedKey(
-				password, password, extendedKey, birthday,
-			)
-
-		// Neither seed nor extended private key was given, so maybe the
-		// third option was chosen, the watch-only initialization. In
-		// this case we need to import each of the xpubs individually.
-		case watchOnlyAccounts != nil:
-			if !cfg.RemoteSigner.Enable {
-				return nil, fmt.Errorf("cannot initialize " +
-					"watch only wallet with remote " +
-					"signer config disabled")
-			}
-
-			birthday = initMsg.WatchOnlyBirthday
-			newWallet, err = loader.CreateNewWatchingOnlyWallet(
-				password, birthday,
-			)
-			if err != nil {
-				break
-			}
-
-			err = importWatchOnlyAccounts(newWallet, initMsg)
-
-		default:
-			// The unlocker service made sure either the cipher seed
-			// or the extended key is set so, we shouldn't get here.
-			// The default case is just here for readability and
-			// completeness.
-			err = fmt.Errorf("cannot create wallet, neither seed " +
-				"nor extended key was given")
-		}
-		if err != nil {
-			// Don't leave the file open in case the new wallet
-			// could not be created for whatever reason.
-			if err := loader.UnloadWallet(); err != nil {
-				ltndLog.Errorf("Could not unload new "+
-					"wallet: %v", err)
-			}
 			return nil, err
 		}
 
@@ -1654,97 +1625,48 @@ func waitForWalletPassword(cfg *Config,
 		}
 
 		return &walletunlocker.WalletUnlockParams{
-			Password:        password,
-			Birthday:        birthday,
-			RecoveryWindow:  recoveryWindow,
-			Wallet:          newWallet,
-			ChansToRestore:  initMsg.ChanBackups,
-			UnloadWallet:    loader.UnloadWallet,
-			StatelessInit:   initMsg.StatelessInit,
-			MacResponseChan: pwService.MacResponseChan,
-			MacRootKey:      initMsg.MacRootKey,
+			Password:                initMsg.Passphrase,
+			Birthday:                birthday,
+			RecoveryWindow:          initMsg.RecoveryWindow,
+			Wallet:                  newWallet,
+			Manager:                 mgr,
+			ResetWalletTransactions: false,
+			ChansToRestore:          initMsg.ChanBackups,
+			UnloadWallet:            unloadFn,
+			StatelessInit:           initMsg.StatelessInit,
+			MacResponseChan:         pwService.MacResponseChan,
+			MacRootKey:              initMsg.MacRootKey,
 		}, nil
 
 	// The wallet has already been created in the past, and is simply being
-	// unlocked. So we'll just return these passphrases.
+	// unlocked.
 	case unlockMsg := <-pwService.UnlockMsgs:
-		// Resetting the transactions is something the user likely only
-		// wants to do once so we add a prominent warning to the log to
-		// remind the user to turn off the setting again after
-		// successful completion.
-		if cfg.ResetWalletTransactions {
-			ltndLog.Warnf("Dropped all transaction history from " +
-				"on-chain wallet. Remember to disable " +
+		if cfg.ResetWalletTransactions &&
+			unlockMsg.ResetWalletTransactions {
+
+			ltndLog.Warnf("Scheduled wallet rescan from birthday " +
+				"on startup. Remember to disable " +
 				"reset-wallet-transactions flag for next " +
 				"start of lnd")
 		}
 
 		return &walletunlocker.WalletUnlockParams{
-			Password:        unlockMsg.Passphrase,
-			RecoveryWindow:  unlockMsg.RecoveryWindow,
-			Wallet:          unlockMsg.Wallet,
+			Password:       unlockMsg.Passphrase,
+			RecoveryWindow: unlockMsg.RecoveryWindow,
+			Wallet:         unlockMsg.Wallet,
+			Manager:        unlockMsg.Manager,
+			ResetWalletTransactions: unlockMsg.
+				ResetWalletTransactions,
 			ChansToRestore:  unlockMsg.ChanBackups,
 			UnloadWallet:    unlockMsg.UnloadWallet,
 			StatelessInit:   unlockMsg.StatelessInit,
 			MacResponseChan: pwService.MacResponseChan,
 		}, nil
 
-	// If we got a shutdown signal we just return with an error immediately
+	// If we got a shutdown signal we just return with an error immediately.
 	case <-shutdownChan:
 		return nil, fmt.Errorf("shutting down")
 	}
-}
-
-// importWatchOnlyAccounts imports all individual account xpubs into our wallet
-// which we created as watch-only.
-func importWatchOnlyAccounts(wallet *wallet.Wallet,
-	initMsg *walletunlocker.WalletInitMsg) error {
-
-	scopes := make([]waddrmgr.ScopedIndex, 0, len(initMsg.WatchOnlyAccounts))
-	for scope := range initMsg.WatchOnlyAccounts {
-		scopes = append(scopes, scope)
-	}
-
-	// We need to import the accounts in the correct order, otherwise the
-	// indices will be incorrect.
-	sort.Slice(scopes, func(i, j int) bool {
-		return scopes[i].Scope.Purpose < scopes[j].Scope.Purpose ||
-			scopes[i].Index < scopes[j].Index
-	})
-
-	for _, scope := range scopes {
-		addrSchema := waddrmgr.ScopeAddrMap[waddrmgr.KeyScopeBIP0084]
-
-		// We want witness pubkey hash by default, except for BIP49
-		// where we want mixed and BIP86 where we want taproot address
-		// formats.
-		switch scope.Scope.Purpose {
-		case waddrmgr.KeyScopeBIP0049Plus.Purpose,
-			waddrmgr.KeyScopeBIP0086.Purpose:
-
-			addrSchema = waddrmgr.ScopeAddrMap[scope.Scope]
-		}
-
-		// We want a human-readable account name. But for the default
-		// on-chain wallet we actually need to call it "default" to make
-		// sure everything works correctly.
-		name := fmt.Sprintf("%s/%d'", scope.Scope.String(), scope.Index)
-		if scope.Index == 0 {
-			name = "default"
-		}
-
-		_, err := wallet.ImportAccountWithScope(
-			name, initMsg.WatchOnlyAccounts[scope],
-			initMsg.WatchOnlyMasterFingerprint, scope.Scope,
-			addrSchema,
-		)
-		if err != nil {
-			return fmt.Errorf("could not import account %v: %w",
-				name, err)
-		}
-	}
-
-	return nil
 }
 
 // handleNeutrinoPostgresDBMigration handles the migration of the neutrino db

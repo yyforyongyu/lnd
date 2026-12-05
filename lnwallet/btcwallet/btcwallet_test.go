@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"math"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -25,25 +26,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// lockedOutpointWallet simulates an output held by btcwallet's memory locker.
-type lockedOutpointWallet struct {
-	ManagedWallet
-	leaseCalled bool
-}
-
-// LockedOutpoint reports that the test output is already locked in memory.
-func (w *lockedOutpointWallet) LockedOutpoint(wire.OutPoint) bool {
-	return true
-}
-
-// LeaseOutputDeprecated records an unexpected attempt to lease the locked output.
-func (w *lockedOutpointWallet) LeaseOutputDeprecated(wtxmgr.LockID, wire.OutPoint,
-	time.Duration) (time.Time, error) {
-
-	w.leaseCalled = true
-	return time.Time{}, nil
-}
-
 // newGenesisMockChain builds a mock.Mock-backed chain.Interface anchored at
 // params's genesis block for fast wallet unit tests and benchmarks.
 func newGenesisMockChain(t testing.TB,
@@ -56,18 +38,15 @@ func newGenesisMockChain(t testing.TB,
 
 	chainSrc := &lnmock.MockChain{}
 	eventSub := lnmock.NewIdleEventSubscription(chainSrc)
-	notifChan := make(chan any)
 	t.Cleanup(func() {
-		close(notifChan)
 		eventSub.AssertExpectations(t)
 		chainSrc.AssertExpectations(t)
 	})
 
 	chainSrc.On("Start").Return(nil).Once()
-	chainSrc.On("Stop").Return().Maybe()
-	chainSrc.On("WaitForShutdown").Return().Maybe()
+	chainSrc.On("Stop").Return().Once()
+	chainSrc.On("WaitForShutdown").Return().Once()
 	chainSrc.On("BackEnd").Return("mock").Maybe()
-	chainSrc.On("Notifications").Return((<-chan any)(notifChan)).Maybe()
 	chainSrc.On("SubscribeChainEvents",
 		mock.Anything,
 	).Return(eventSub).Maybe()
@@ -107,21 +86,24 @@ func derivePrivKeyByBIP32PathForTest(w *BtcWallet,
 	return privKey, nil
 }
 
-// newSQLiteUnitTestWallet creates and starts an unlocked unit-test BtcWallet
-// in t.TempDir() using MockChain for fast unit tests.
+// newSQLiteUnitTestWallet creates and starts an unlocked SQLite-backed
+// BtcWallet in t.TempDir() using MockChain for fast unit tests.
 func newSQLiteUnitTestWallet(t *testing.T) *BtcWallet {
 	t.Helper()
 
 	params := &chaincfg.RegressionNetParams
 	chainSrc := newGenesisMockChain(t, params)
-	loaderOpt := LoaderWithLocalWalletDB(t.TempDir(), false, time.Minute)
+	mgrCfg := wallet.ManagerConfig{
+		Backend:    wallet.DBBackendSQLite,
+		DataSource: filepath.Join(t.TempDir(), "wallet.sqlite"),
+	}
 	cfg := Config{
 		PrivatePass:   []byte("unit-test-pass"),
 		HdSeed:        seedBytes,
 		NetParams:     params,
 		CoinType:      params.HDCoinType,
 		ChainSource:   chainSrc,
-		LoaderOptions: []LoaderOption{loaderOpt},
+		ManagerConfig: &mgrCfg,
 	}
 
 	w, err := New(cfg, blockcache.NewBlockCache(1024))
@@ -135,19 +117,22 @@ func newSQLiteUnitTestWallet(t *testing.T) *BtcWallet {
 	return w
 }
 
-// TestLeaseOutputRejectsInMemoryLock verifies that the legacy lease path
-// preserves the in-memory double-lock guard.
-func TestLeaseOutputRejectsInMemoryLock(t *testing.T) {
+// TestMapLeaseErrorUnknownOutputError verifies that LeaseOutput translates
+// managed wallet unknown-output errors onto the wtxmgr.ErrUnknownOutput
+// sentinel expected by callers.
+func TestMapLeaseErrorUnknownOutputError(t *testing.T) {
 	t.Parallel()
 
-	backend := &lockedOutpointWallet{}
-	wallet := &BtcWallet{wallet: backend}
+	// Arrange: Create an initialized SQLite wallet with no UTXOs.
+	w := newSQLiteUnitTestWallet(t)
 
-	_, err := wallet.LeaseOutput(
-		wtxmgr.LockID{}, wire.OutPoint{}, time.Minute,
+	// Act: Attempt to lease an unknown output.
+	_, err := w.LeaseOutput(
+		wtxmgr.LockID{1}, wire.OutPoint{Index: 7}, time.Minute,
 	)
-	require.ErrorIs(t, err, wtxmgr.ErrOutputAlreadyLocked)
-	require.False(t, backend.leaseCalled)
+
+	// Assert: Verify wtxmgr.ErrUnknownOutput is returned.
+	require.ErrorIs(t, err, wtxmgr.ErrUnknownOutput)
 }
 
 // TestIsSyncedWalletNotSyncedSuccess verifies that checkWalletSynced reports
@@ -615,6 +600,13 @@ func TestFetchTxSuccess(t *testing.T) {
 	existingTx.AddTxOut(wire.NewTxOut(10_000, pkScript))
 	txHash := existingTx.TxHash()
 
+	var rawTx bytes.Buffer
+	require.NoError(t, existingTx.Serialize(&rawTx))
+
+	canonicalTx := wire.NewMsgTx(2)
+	err = canonicalTx.Deserialize(bytes.NewReader(rawTx.Bytes()))
+	require.NoError(t, err)
+
 	acceptResults := []*btcjson.TestMempoolAcceptResult{{
 		Txid:    txHash.String(),
 		Allowed: true,
@@ -626,14 +618,16 @@ func TestFetchTxSuccess(t *testing.T) {
 		existingTx, false,
 	).Return(&txHash, nil).Once()
 
+	// Allow optional startup rebroadcast of the DB-deserialized unmined
+	// tx if syncer enters live mode after PublishTransaction.
+	mockChain.On("TestMempoolAccept",
+		[]*wire.MsgTx{canonicalTx}, float64(0),
+	).Return(acceptResults, nil).Maybe()
+	mockChain.On("SendRawTransaction",
+		canonicalTx, false,
+	).Return(&txHash, nil).Maybe()
+
 	require.NoError(t, w.PublishTransaction(existingTx, ""))
-
-	var rawTx bytes.Buffer
-	require.NoError(t, existingTx.Serialize(&rawTx))
-
-	canonicalTx := wire.NewMsgTx(2)
-	err = canonicalTx.Deserialize(bytes.NewReader(rawTx.Bytes()))
-	require.NoError(t, err)
 
 	testCases := []struct {
 		name   string
@@ -673,16 +667,16 @@ func TestFetchTxSuccess(t *testing.T) {
 func TestFetchTxError(t *testing.T) {
 	t.Parallel()
 
-	// Create a wallet and close its underlying database so FetchTx hits a
-	// storage failure rather than a missing-tx result.
+	// Create a wallet and stop its manager so FetchTx hits a stopped-wallet
+	// failure rather than a missing-tx result.
 	w := newSQLiteUnitTestWallet(t)
-	require.NoError(t, w.db.Close())
+	require.NoError(t, w.manager.Stop())
 
-	// Query FetchTx against the closed wallet database to trigger the
+	// Query FetchTx against the stopped wallet manager to trigger the
 	// backend error path.
 	gotTx, err := w.FetchTx(chainhash.Hash{0xbb})
 
-	// Verify FetchTx returns a nil tx alongside a non-nil backend error.
+	// Verify FetchTx returns a nil tx alongside wallet.ErrWalletStopped.
 	require.Nil(t, gotTx)
-	require.Error(t, err)
+	require.ErrorIs(t, err, wallet.ErrWalletStopped)
 }
