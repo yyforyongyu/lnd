@@ -2,11 +2,13 @@ package btcwallet
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -17,10 +19,10 @@ import (
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
-	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
+	"github.com/btcsuite/btcwallet/pkg/btcunit"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wallet/txauthor"
@@ -32,7 +34,6 @@ import (
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/kvdb"
-	"github.com/lightningnetwork/lnd/lnutils"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 )
@@ -620,10 +621,112 @@ func (b *BtcWallet) IsOurAddress(a address.Address) bool {
 // wallet.
 //
 // NOTE: This is a part of the WalletController interface.
-func (b *BtcWallet) AddressInfo(a address.Address) (waddrmgr.ManagedAddress,
-	error) {
+func (b *BtcWallet) AddressInfo(a address.Address) (*base.AddressInfo, error) {
+	info, err := b.wallet.GetAddressInfo(
+		context.Background(), base.GetAddressInfoQuery{
+			Addr:        a,
+			SkipBalance: true,
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
 
-	return b.wallet.AddressInfoDeprecated(a)
+	return &info, nil
+}
+
+// scopeListAddrType returns the canonical waddrmgr.AddressType used to query
+// Wallet.ListAddresses for a non-custom account.
+func scopeListAddrType(scope waddrmgr.KeyScope) (waddrmgr.AddressType, bool) {
+	schema, ok := waddrmgr.ScopeAddrMap[scope]
+	if !ok {
+		return 0, false
+	}
+
+	return schema.ExternalAddrType, true
+}
+
+// importedAddrTypesForScope maps a default BIP key scope to the raw imported
+// address types belonging to that scope across KVDB and SQL stores.
+func importedAddrTypesForScope(
+	scope waddrmgr.KeyScope) []waddrmgr.AddressType {
+
+	addrType, ok := scopeListAddrType(scope)
+	if !ok {
+		return nil
+	}
+
+	if scope == waddrmgr.KeyScopeBIP0086 {
+		return []waddrmgr.AddressType{
+			addrType, waddrmgr.TaprootScript,
+		}
+	}
+
+	return []waddrmgr.AddressType{addrType}
+}
+
+// kvdbImportedAccounts queries each default key scope's "imported" account
+// deterministically on KVDB wallets so per-scope ImportedKeyCount values are
+// never dropped by map-ordered ListAccountsByName short-circuiting.
+func (b *BtcWallet) kvdbImportedAccounts(
+	ctx context.Context) ([]*base.AccountInfo, error) {
+
+	var out []*base.AccountInfo
+	for _, scope := range waddrmgr.DefaultKeyScopes {
+		acct, err := b.wallet.GetAccount(
+			ctx, scope, waddrmgr.ImportedAddrAccountName,
+		)
+		if keychain.IsAccountNotFoundErr(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, acct)
+	}
+
+	return out, nil
+}
+
+// listAccountByNameAndScope fetches a single named account within keyScope.
+func (b *BtcWallet) listAccountByNameAndScope(ctx context.Context, name string,
+	keyScope waddrmgr.KeyScope) ([]*base.AccountInfo, error) {
+
+	account, err := b.wallet.GetAccount(ctx, keyScope, name)
+	if err != nil {
+		return nil, err
+	}
+
+	return []*base.AccountInfo{account}, nil
+}
+
+// listAccountsByScope returns all accounts in keyScope.
+func (b *BtcWallet) listAccountsByScope(ctx context.Context,
+	keyScope waddrmgr.KeyScope) ([]*base.AccountInfo, error) {
+
+	accounts, err := b.wallet.ListAccountsByScope(ctx, keyScope)
+	if err != nil && !keychain.IsAccountNotFoundErr(err) {
+		return nil, err
+	}
+
+	res := make([]*base.AccountInfo, 0, len(accounts)+1)
+	for i := range accounts {
+		acctCopy := accounts[i]
+		res = append(res, &acctCopy)
+	}
+
+	// The scoped KVDB listing leaves out the reserved imported account.
+	importedAcct, err := b.wallet.GetAccount(
+		ctx, keyScope, waddrmgr.ImportedAddrAccountName,
+	)
+	if err != nil && !keychain.IsAccountNotFoundErr(err) {
+		return nil, err
+	}
+	if importedAcct != nil {
+		res = append(res, importedAcct)
+	}
+
+	return res, nil
 }
 
 // ListAccounts retrieves all accounts belonging to the wallet by default. A
@@ -632,119 +735,158 @@ func (b *BtcWallet) AddressInfo(a address.Address) (waddrmgr.ManagedAddress,
 //
 // This is a part of the WalletController interface.
 func (b *BtcWallet) ListAccounts(name string,
-	keyScope *waddrmgr.KeyScope) ([]*waddrmgr.AccountProperties, error) {
+	keyScope *waddrmgr.KeyScope) ([]*base.AccountInfo, error) {
 
-	var res []*waddrmgr.AccountProperties
+	ctx := context.Background()
+
 	switch {
-	// If both the name and key scope filters were provided, we'll return
-	// the existing account matching those.
 	case name != "" && keyScope != nil:
-		account, err := b.wallet.AccountPropertiesByName(*keyScope, name)
-		if err != nil {
-			return nil, err
-		}
-		res = append(res, account)
+		return b.listAccountByNameAndScope(ctx, name, *keyScope)
 
-	// Only the name filter was provided.
 	case name != "" && keyScope == nil:
-		// If the name corresponds to the default or imported accounts,
-		// we'll return them for all our supported key scopes.
-		if name == lnwallet.DefaultAccountName ||
-			name == waddrmgr.ImportedAddrAccountName {
+		return b.listAccountsByName(ctx, name)
 
-			for _, defaultScope := range LndDefaultKeyScopes {
-				a, err := b.wallet.AccountPropertiesByName(
-					defaultScope, name,
-				)
-				if err != nil {
-					return nil, err
-				}
-				res = append(res, a)
-			}
-
-			break
-		}
-
-		// In theory, there should be only one custom account for the
-		// given name. However, due to a lack of check, users could
-		// create custom accounts with various key scopes. This
-		// behaviour has been fixed but, we return all potential custom
-		// accounts with the given name.
-		for _, scope := range waddrmgr.DefaultKeyScopes {
-			a, err := b.wallet.AccountPropertiesByName(
-				scope, name,
-			)
-			switch {
-			case waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound):
-				continue
-
-			// In the specific case of a wallet initialized only by
-			// importing account xpubs (watch only wallets), it is
-			// possible that some keyscopes will be 'unknown' by the
-			// wallet (depending on the xpubs given to initialize
-			// it). If the keyscope is not found, just skip it.
-			case waddrmgr.IsError(err, waddrmgr.ErrScopeNotFound):
-				continue
-
-			case err != nil:
-				return nil, err
-			}
-
-			res = append(res, a)
-		}
-		if len(res) == 0 {
-			return nil, newAccountNotFoundError(name)
-		}
-
-	// Only the key scope filter was provided, so we'll return all accounts
-	// matching it.
 	case name == "" && keyScope != nil:
-		accounts, err := b.wallet.Accounts(*keyScope)
-		if err != nil {
-			return nil, err
-		}
-		for _, account := range accounts.Accounts {
-			res = append(res, &account.AccountProperties)
-		}
+		return b.listAccountsByScope(ctx, *keyScope)
 
-	// Neither of the filters were provided, so return all accounts for our
-	// supported key scopes.
-	case name == "" && keyScope == nil:
-		for _, defaultScope := range LndDefaultKeyScopes {
-			accounts, err := b.wallet.Accounts(defaultScope)
-			if err != nil {
-				return nil, err
-			}
-			for _, account := range accounts.Accounts {
-				res = append(res, &account.AccountProperties)
-			}
-		}
+	default:
+		return b.listAllAccounts(ctx)
+	}
+}
 
-		accounts, err := b.wallet.Accounts(waddrmgr.KeyScope{
-			Purpose: keychain.BIP0043Purpose,
-			Coin:    b.cfg.CoinType,
-		})
-		if err != nil {
-			return nil, err
+// listAccountsByName retrieves accounts matching name across all applicable key
+// scopes when no explicit keyScope filter is supplied.
+func (b *BtcWallet) listAccountsByName(ctx context.Context,
+	name string) ([]*base.AccountInfo, error) {
+
+	if name == waddrmgr.ImportedAddrAccountName {
+		return b.kvdbImportedAccounts(ctx)
+	}
+
+	accounts, err := b.wallet.ListAccountsByName(ctx, name)
+	if err != nil && !keychain.IsAccountNotFoundErr(err) {
+		return nil, err
+	}
+
+	allowedScopes := waddrmgr.DefaultKeyScopes
+	if name == lnwallet.DefaultAccountName {
+		allowedScopes = LndDefaultKeyScopes
+	}
+
+	res := make([]*base.AccountInfo, 0, len(allowedScopes))
+	for _, scope := range allowedScopes {
+		for i := range accounts {
+			if accounts[i].KeyScope == scope {
+				acctCopy := accounts[i]
+				res = append(res, &acctCopy)
+			}
 		}
-		for _, account := range accounts.Accounts {
-			res = append(res, &account.AccountProperties)
+	}
+	if len(res) == 0 {
+		return nil, newAccountNotFoundError(name)
+	}
+
+	return res, nil
+}
+
+// isLndDefaultScope reports whether scope belongs to LndDefaultKeyScopes.
+func isLndDefaultScope(scope waddrmgr.KeyScope) bool {
+	for _, defaultScope := range LndDefaultKeyScopes {
+		if scope == defaultScope {
+			return true
+		}
+	}
+
+	return false
+}
+
+// listAllAccounts returns the deduplicated union of default, imported, and
+// purpose-1017 accounts across the wallet.
+func (b *BtcWallet) listAllAccounts(
+	ctx context.Context) ([]*base.AccountInfo, error) {
+
+	allAccounts, err := b.wallet.ListAccounts(ctx)
+	if err != nil && !keychain.IsAccountNotFoundErr(err) {
+		return nil, err
+	}
+
+	type acctKey struct {
+		scope waddrmgr.KeyScope
+		name  string
+	}
+
+	var res []*base.AccountInfo
+	seen := make(map[acctKey]bool)
+	addAccount := func(a base.AccountInfo) {
+		k := acctKey{scope: a.KeyScope, name: a.AccountName}
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		res = append(res, &a)
+	}
+
+	for i := range allAccounts {
+		if isLndDefaultScope(allAccounts[i].KeyScope) {
+			addAccount(allAccounts[i])
+		}
+	}
+
+	importedAccts, err := b.kvdbImportedAccounts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, acct := range importedAccts {
+		addAccount(*acct)
+	}
+
+	for i := range allAccounts {
+		if allAccounts[i].KeyScope == b.chainKeyScope {
+			addAccount(allAccounts[i])
 		}
 	}
 
 	return res, nil
 }
 
-// newAccountNotFoundError returns an error indicating that the manager didn't
-// find the specific account. This error is used to be compatible with the old
-// 'LookupAccount' behaviour previously used.
+// ResolveAccountIndex resolves the non-hardened BIP-0032 account index for an
+// account, falling back to the hardened depth-3 child index of its extended
+// public key when no explicit AccountNumber is stored.
+func ResolveAccountIndex(acct *base.AccountInfo) (uint32, bool, error) {
+	if acct == nil {
+		return 0, false, nil
+	}
+	if acct.AccountNumber != nil {
+		return uint32(*acct.AccountNumber), true, nil
+	}
+	if len(acct.PublicKey) == 0 {
+		return 0, false, nil
+	}
+
+	xpub, err := hdkeychain.NewKeyFromString(string(acct.PublicKey))
+	if err != nil {
+		return 0, false, fmt.Errorf("unable to parse account "+
+			"public key: %w", err)
+	}
+	if xpub.Depth() != 3 ||
+		xpub.ChildIndex() < hdkeychain.HardenedKeyStart {
+
+		return 0, false, nil
+	}
+
+	return xpub.ChildIndex() - hdkeychain.HardenedKeyStart, true, nil
+}
+
+// newAccountNotFoundError returns an error matching both
+// base.ErrAccountNotFound and legacy waddrmgr.ErrAccountNotFound.
 func newAccountNotFoundError(name string) error {
 	str := fmt.Sprintf("account name '%s' not found", name)
 
-	return waddrmgr.ManagerError{
-		ErrorCode:   waddrmgr.ErrAccountNotFound,
-		Description: str,
-	}
+	return fmt.Errorf("%w: %w", base.ErrAccountNotFound,
+		waddrmgr.ManagerError{
+			ErrorCode:   waddrmgr.ErrAccountNotFound,
+			Description: str,
+		})
 }
 
 // RequiredReserve returns the minimum amount of satoshis that should be
@@ -763,6 +905,37 @@ func (b *BtcWallet) RequiredReserve(
 	return reserved
 }
 
+// toWalletAddressProperties converts btcwallet AddressInfo entries into
+// lnwallet AddressProperty entries, formatting custom purpose-1017 keys as
+// hex-encoded compressed public keys with zero on-chain balance.
+func toWalletAddressProperties(listed []base.AddressInfo,
+	isLndCustom bool) []lnwallet.AddressProperty {
+
+	props := make([]lnwallet.AddressProperty, len(listed))
+	for idx := range listed {
+		info := listed[idx]
+		addressString := info.Addr.String()
+		balance := info.Balance
+		if isLndCustom && info.PubKey != nil {
+			addressString = hex.EncodeToString(
+				info.PubKey.SerializeCompressed(),
+			)
+			balance = 0
+		}
+
+		_, _, derivationPath, _ := Bip32DerivationFromAddress(&info)
+		props[idx] = lnwallet.AddressProperty{
+			Address:        addressString,
+			Internal:       info.Internal,
+			Balance:        balance,
+			PublicKey:      info.PubKey,
+			DerivationPath: derivationPath,
+		}
+	}
+
+	return props
+}
+
 // ListAddresses retrieves all the addresses along with their balance. An
 // account name filter can be provided to filter through all of the
 // wallet accounts and return the addresses of only those matching.
@@ -771,108 +944,112 @@ func (b *BtcWallet) RequiredReserve(
 func (b *BtcWallet) ListAddresses(name string,
 	showCustomAccounts bool) (lnwallet.AccountAddressMap, error) {
 
+	ctx := context.Background()
+
 	accounts, err := b.ListAccounts(name, nil)
 	if err != nil {
 		return nil, err
 	}
 
 	addresses := make(lnwallet.AccountAddressMap)
-	addressBalance := make(map[string]btcutil.Amount)
-
-	// Retrieve all the unspent ouputs.
-	outputs, err := b.wallet.ListUnspentDeprecated(0, math.MaxInt32, "")
-	if err != nil {
-		return nil, err
-	}
-
-	// Calculate the total balance of each address.
-	for _, output := range outputs {
-		amount, err := btcutil.NewAmount(output.Amount)
-		if err != nil {
-			return nil, err
-		}
-
-		addressBalance[output.Address] += amount
-	}
-
 	for _, accntDetails := range accounts {
 		accntScope := accntDetails.KeyScope
-		managedAddrs, err := b.wallet.AccountManagedAddresses(
-			accntDetails.KeyScope, accntDetails.AccountNumber,
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		// Only consider those accounts which have addresses.
-		if len(managedAddrs) == 0 {
+		isLndCustom := accntScope.Purpose == keychain.BIP0043Purpose
+		if isLndCustom && !showCustomAccounts {
 			continue
 		}
 
-		// All the lnd internal/custom keys for channels and other
-		// functionality are derived from the same scope. Since they
-		// aren't really used as addresses and will never have an
-		// on-chain balance, we'll want to show the public key instead.
-		isLndCustom := accntScope.Purpose == keychain.BIP0043Purpose
-		addressProperties := make(
-			[]lnwallet.AddressProperty, len(managedAddrs),
-		)
-
-		for idx, managedAddr := range managedAddrs {
-			addr := managedAddr.Address()
-			addressString := addr.String()
-
-			// Hex-encode the compressed public key for custom lnd
-			// keys, addresses don't make a lot of sense.
-			var (
-				pubKey         *btcec.PublicKey
-				derivationPath string
+		// Imported raw keys on SQL can span multiple address types
+		// under the synthetic "imported" account name.
+		isImported := accntDetails.AccountName ==
+			waddrmgr.ImportedAddrAccountName
+		if isImported {
+			props, err := b.listImportedAccountAddresses(
+				ctx, accntScope, accntDetails.AccountName,
 			)
-			pka, ok := managedAddr.(waddrmgr.ManagedPubKeyAddress)
-			if ok {
-				pubKey = pka.PubKey()
-
-				// There can be an error in two cases: Either
-				// the address isn't a managed pubkey address,
-				// which we already checked above, or the
-				// address is imported in which case we don't
-				// know the derivation path, and it will just be
-				// empty anyway.
-				_, _, derivationPath, _ =
-					Bip32DerivationFromAddress(pka)
+			if err != nil {
+				return nil, err
 			}
-			if pubKey != nil && isLndCustom {
-				addressString = hex.EncodeToString(
-					pubKey.SerializeCompressed(),
-				)
+			if len(props) > 0 {
+				addresses[accntDetails] = props
 			}
 
-			addressProperties[idx] = lnwallet.AddressProperty{
-				Address:        addressString,
-				Internal:       managedAddr.Internal(),
-				Balance:        addressBalance[addressString],
-				PublicKey:      pubKey,
-				DerivationPath: derivationPath,
-			}
+			continue
 		}
 
-		if accntScope.Purpose != keychain.BIP0043Purpose ||
-			showCustomAccounts {
-
-			addresses[accntDetails] = addressProperties
+		listedAddrs, err := b.wallet.ListAddresses(
+			ctx, base.AddressQuery{
+				IncludeDetails: true,
+				Scope:          &accntScope,
+				AccountName:    accntDetails.AccountName,
+			},
+		)
+		if err != nil {
+			return nil, err
 		}
+		if len(listedAddrs) == 0 {
+			continue
+		}
+		if isLndCustom {
+			sortCustomListedAddrs(listedAddrs)
+		}
+
+		addresses[accntDetails] = toWalletAddressProperties(
+			listedAddrs, isLndCustom,
+		)
 	}
 
 	return addresses, nil
 }
 
-// accountCreator is the subset of btcwallet's wallet API needed to derive a
-// brand new account from the wallet's master key. It is declared here because
-// btcwallet's base.Interface does not include NextAccount yet.
-type accountCreator interface {
-	// NextAccount creates the next account within the given key scope and
-	// returns its account number.
-	NextAccount(scope waddrmgr.KeyScope, name string) (uint32, error)
+// sortCustomListedAddrs orders listed purpose-1017 entries with external
+// addresses before internal addresses and ascending derivation index per
+// branch so RPC callers retain deterministic key-family ordering.
+func sortCustomListedAddrs(listed []base.AddressInfo) {
+	slices.SortStableFunc(listed, func(a, b base.AddressInfo) int {
+		if a.Internal != b.Internal {
+			if !a.Internal {
+				return -1
+			}
+
+			return 1
+		}
+
+		if a.Derivation != nil && b.Derivation != nil {
+			return cmp.Compare(
+				a.Derivation.Index, b.Derivation.Index,
+			)
+		}
+
+		return 0
+	})
+}
+
+// listImportedAccountAddresses lists addresses under the "imported" account for
+// accntScope across all supported raw imported address types (including both
+// TaprootPubKey and TaprootScript under BIP-0086).
+func (b *BtcWallet) listImportedAccountAddresses(ctx context.Context,
+	accntScope waddrmgr.KeyScope,
+	accountName string) ([]lnwallet.AddressProperty, error) {
+
+	var allProps []base.AddressInfo
+	for _, addrType := range importedAddrTypesForScope(accntScope) {
+		at := addrType
+		listed, err := b.wallet.ListAddresses(ctx, base.AddressQuery{
+			IncludeDetails: true,
+			AccountName:    accountName,
+			AddrType:       &at,
+		})
+		if err != nil {
+			return nil, err
+		}
+		allProps = append(allProps, listed...)
+	}
+	if len(allProps) == 0 {
+		return nil, nil
+	}
+
+	return toWalletAddressProperties(allProps, false), nil
 }
 
 // CreateAccount creates a new account within the given key scope, deriving the
@@ -890,15 +1067,12 @@ type accountCreator interface {
 //
 // This is a part of the WalletController interface.
 func (b *BtcWallet) CreateAccount(keyScope waddrmgr.KeyScope,
-	name string) (*waddrmgr.AccountProperties, error) {
+	name string) (*base.AccountInfo, error) {
 
 	if name == "" {
 		return nil, errors.New("account name is required")
 	}
 
-	// The wallet creates both of these accounts itself, in every key scope,
-	// and neither is backed by a derived account key we could recreate
-	// here.
 	if name == lnwallet.DefaultAccountName ||
 		name == waddrmgr.ImportedAddrAccountName {
 
@@ -906,144 +1080,147 @@ func (b *BtcWallet) CreateAccount(keyScope waddrmgr.KeyScope,
 			"wallet", name)
 	}
 
-	// Everything below reads and then mutates the account namespace, and
-	// btcwallet cannot do that in one database transaction, so hold the
-	// lock across both. It only serialises callers within this process;
-	// nothing stops a second process driving the same wallet, but lnd is
-	// the sole writer of its own.
 	b.accountMtx.Lock()
 	defer b.accountMtx.Unlock()
 
-	// Reject a duplicate name in *any* key scope, not just the requested
-	// one. Coin selection resolves a custom account name through
-	// lookupFirstCustomAccount, which returns whichever scope happens to
-	// match first, so the same name existing under two scopes would make
-	// every later funding call for that name ambiguous. btcwallet's own
-	// duplicate check is per-scope, so it would not catch that.
 	_, err := b.ListAccounts(name, nil)
 	switch {
 	case err == nil:
 		return nil, fmt.Errorf("account %v already exists", name)
 
-	// The name is free in every scope, which is what we want.
-	case waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound):
+	case keychain.IsAccountNotFoundErr(err):
 
 	default:
 		return nil, err
 	}
 
-	// btcwallet's base.Interface does not expose NextAccount yet, even
-	// though the concrete *wallet.Wallet implements it. Assert for the
-	// capability instead of widening the interface, so lnd doesn't need to
-	// carry a forked btcwallet: a replace directive here would not
-	// propagate to modules that depend on lnd, and would have to be
-	// duplicated by every one of them. This assertion can be dropped once
-	// NextAccount is part of base.Interface upstream.
-	creator, ok := b.wallet.(accountCreator)
-	if !ok {
-		return nil, fmt.Errorf("wallet of type %T does not support "+
-			"creating accounts", b.wallet)
-	}
-
-	account, err := creator.NextAccount(keyScope, name)
+	acctInfo, err := b.wallet.NewAccount(
+		context.Background(), base.NewAccountParams{
+			Scope: keyScope,
+			Name:  name,
+		},
+	)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create account %v: %w",
 			name, err)
 	}
 
-	props, err := b.wallet.AccountProperties(keyScope, account)
-	if err != nil {
-		return nil, fmt.Errorf("unable to fetch properties of new "+
-			"account %v: %w", name, err)
+	return acctInfo, nil
+}
+
+// deriveDryRunBranchAddrs derives the first count addresses along branch for an
+// account extended public key using addrType and netParams without mutating
+// wallet state.
+func deriveDryRunBranchAddrs(accountPubKey *hdkeychain.ExtendedKey,
+	branch uint32, count uint32, addrType waddrmgr.AddressType,
+	netParams *chaincfg.Params) ([]address.Address, error) {
+
+	switch addrType {
+	case waddrmgr.WitnessPubKey, waddrmgr.NestedWitnessPubKey,
+		waddrmgr.TaprootPubKey:
+
+	default:
+		return nil, fmt.Errorf("unsupported dry-run address type %v",
+			addrType)
 	}
 
-	return props, nil
+	branchKey, err := accountPubKey.Derive(branch)
+	if err != nil {
+		return nil, err
+	}
+
+	addrs := make([]address.Address, 0, count)
+	for i := range count {
+		childKey, err := branchKey.Derive(i)
+		if err != nil {
+			if errors.Is(err, hdkeychain.ErrInvalidChild) {
+				continue
+			}
+
+			return nil, err
+		}
+		pubKey, err := childKey.ECPubKey()
+		if err != nil {
+			return nil, err
+		}
+
+		addr, err := addrType.AddrFromPubKeyBytes(
+			pubKey.SerializeCompressed(), netParams,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		addrs = append(addrs, addr)
+	}
+
+	return addrs, nil
 }
 
 // ImportAccount imports an account backed by an account extended public key.
-// The master key fingerprint denotes the fingerprint of the root key
-// corresponding to the account public key (also known as the key with
-// derivation path m/). This may be required by some hardware wallets for proper
-// identification and signing.
-//
-// The address type can usually be inferred from the key's version, but may be
-// required for certain keys to map them into the proper scope.
-//
-// For custom accounts, we will first check if there is no account with the same
-// name (even with a different key scope). No custom account should have various
-// key scopes as it will result in non-deterministic behaviour.
-//
-// For BIP-0044 keys, an address type must be specified as we intend to not
-// support importing BIP-0044 keys into the wallet using the legacy
-// pay-to-pubkey-hash (P2PKH) scheme. A nested witness address type will force
-// the standard BIP-0049 derivation scheme, while a witness address type will
-// force the standard BIP-0084 derivation scheme.
-//
-// For BIP-0049 keys, an address type must also be specified to make a
-// distinction between the standard BIP-0049 address schema (nested witness
-// pubkeys everywhere) and our own BIP-0049Plus address schema (nested pubkeys
-// externally, witness pubkeys internally).
 //
 // This is a part of the WalletController interface.
-func (b *BtcWallet) ImportAccount(name string, accountPubKey *hdkeychain.ExtendedKey,
-	masterKeyFingerprint uint32, addrType *waddrmgr.AddressType,
-	dryRun bool) (*waddrmgr.AccountProperties, []address.Address,
-	[]address.Address, error) {
+func (b *BtcWallet) ImportAccount(name string,
+	accountPubKey *hdkeychain.ExtendedKey, masterKeyFingerprint uint32,
+	addrType *waddrmgr.AddressType, dryRun bool) (*base.AccountInfo,
+	[]address.Address, []address.Address, error) {
 
-	// This shares the account namespace with CreateAccount and does the
-	// same check-then-act against it, so it takes the same lock; see the
-	// field's documentation.
+	if addrType == nil {
+		return nil, nil, nil, errors.New(
+			"address type must be specified",
+		)
+	}
+
 	b.accountMtx.Lock()
 	defer b.accountMtx.Unlock()
 
-	// For custom accounts, we first check if there is no existing account
-	// with the same name.
 	if name != lnwallet.DefaultAccountName &&
 		name != waddrmgr.ImportedAddrAccountName {
 
 		_, err := b.ListAccounts(name, nil)
 		if err == nil {
 			return nil, nil, nil,
-				fmt.Errorf("account '%s' already exists",
-					name)
+				fmt.Errorf("account '%s' already exists", name)
 		}
-		if !waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound) {
+		if !keychain.IsAccountNotFoundErr(err) {
 			return nil, nil, nil, err
 		}
+	}
+
+	ctx := context.Background()
+	fp := base.MasterFingerprint(masterKeyFingerprint)
+	importParams := base.ImportAccountParams{
+		XPub:                 accountPubKey,
+		MasterKeyFingerprint: &fp,
+		Name:                 name,
+		AddrType:             *addrType,
+	}
+
+	accountInfo, err := b.wallet.ImportAccount(ctx, importParams, dryRun)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
 	if !dryRun {
-		accountProps, err := b.wallet.ImportAccountDeprecated(
-			name, accountPubKey, masterKeyFingerprint, addrType,
-		)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return accountProps, nil, nil, nil
+		return accountInfo, nil, nil, nil
 	}
 
-	// Derive addresses from both the external and internal branches of the
-	// account. There's no risk of address inflation as this is only done
-	// for dry runs.
-	accountProps, extAddrs, intAddrs, err := b.wallet.ImportAccountDryRun(
-		name, accountPubKey, masterKeyFingerprint, addrType,
-		dryRunImportAccountNumAddrs,
+	externalAddrs, err := deriveDryRunBranchAddrs(
+		accountPubKey, 0, dryRunImportAccountNumAddrs,
+		accountInfo.AddrSchema.ExternalAddrType, b.netParams,
+	)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	internalAddrs, err := deriveDryRunBranchAddrs(
+		accountPubKey, 1, dryRunImportAccountNumAddrs,
+		accountInfo.AddrSchema.InternalAddrType, b.netParams,
 	)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 
-	externalAddrs := make([]address.Address, len(extAddrs))
-	for i := 0; i < len(extAddrs); i++ {
-		externalAddrs[i] = extAddrs[i].Address()
-	}
-
-	internalAddrs := make([]address.Address, len(intAddrs))
-	for i := 0; i < len(intAddrs); i++ {
-		internalAddrs[i] = intAddrs[i].Address()
-	}
-
-	return accountProps, externalAddrs, internalAddrs, nil
+	return accountInfo, externalAddrs, internalAddrs, nil
 }
 
 // ImportPublicKey imports a single derived public key into the wallet. The
@@ -1056,32 +1233,223 @@ func (b *BtcWallet) ImportAccount(name string, accountPubKey *hdkeychain.Extende
 func (b *BtcWallet) ImportPublicKey(pubKey *btcec.PublicKey,
 	addrType waddrmgr.AddressType) error {
 
-	return b.wallet.ImportPublicKeyDeprecated(pubKey, addrType)
+	return b.wallet.ImportPublicKey(context.Background(), pubKey, addrType)
 }
 
 // ImportTaprootScript imports a user-provided taproot script into the address
 // manager. The imported script will act as a pay-to-taproot address.
-func (b *BtcWallet) ImportTaprootScript(scope waddrmgr.KeyScope,
-	tapscript *waddrmgr.Tapscript) (waddrmgr.ManagedAddress, error) {
+func (b *BtcWallet) ImportTaprootScript(_ waddrmgr.KeyScope,
+	tapscript *waddrmgr.Tapscript) (*base.AddressInfo, error) {
 
-	// We want to be able to import script addresses into a watch-only
-	// wallet, which is only possible if we don't encrypt the script with
-	// the private key encryption key. By specifying the script as being
-	// "not secret", we can also decrypt the script in a watch-only wallet.
-	const isSecretScript = false
+	if tapscript == nil {
+		return nil, errors.New("tapscript cannot be nil")
+	}
 
-	// Currently, only v1 (Taproot) scripts are supported. We don't even
-	// know what a v2 witness version would look like at this point.
-	const witnessVersionTaproot byte = 1
-
-	return b.wallet.ImportTaprootScriptDeprecated(
-		scope, tapscript, nil, witnessVersionTaproot, isSecretScript,
+	info, err := b.wallet.ImportTaprootScript(
+		context.Background(), *tapscript,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	return &info, nil
+}
+
+// insufficientFundsError implements txauthor.InputSourceError when a wallet
+// account has no eligible UTXOs available for coin selection.
+type insufficientFundsError struct{}
+
+// Compile-time check that insufficientFundsError implements
+// txauthor.InputSourceError.
+var _ txauthor.InputSourceError = insufficientFundsError{}
+
+// InputSourceError marks insufficientFundsError as a txauthor.InputSourceError.
+func (insufficientFundsError) InputSourceError() {}
+
+// Error returns the canonical insufficient-funds message.
+func (insufficientFundsError) Error() string {
+	return "insufficient funds available to construct transaction"
+}
+
+// isImmatureCoinbase reports whether an unspent output is an immature coinbase
+// output that cannot yet be selected or listed for spending.
+func (b *BtcWallet) isImmatureCoinbase(utxo *base.Utxo) bool {
+	return utxo.IsCoinbase &&
+		utxo.Confirmations < int32(b.netParams.CoinbaseMaturity)
+}
+
+// isEligibleAutoCoin reports whether utxo satisfies the wallet-wide eligibility
+// rules shared by automatic coin selection in SendOutputs, CreateSimpleTx,
+// FundPsbt, and ListUnspentWitness.
+func (b *BtcWallet) isEligibleAutoCoin(ctx context.Context,
+	utxo *base.Utxo) bool {
+
+	return !utxo.Locked && !utxo.HasConflictingTx &&
+		!b.isImmatureCoinbase(utxo) &&
+		witnessAddressType(utxo.PkScript) != lnwallet.UnknownAddressType
+}
+
+// validateManualSimpleTxUtxo verifies that an explicitly selected outpoint
+// belongs to the default wallet account, is unlocked, has no conflicting
+// spend, satisfies minConfs, and is not an immature coinbase output.
+func (b *BtcWallet) validateManualSimpleTxUtxo(ctx context.Context,
+	op wire.OutPoint, minConfs int32) (*base.Utxo, error) {
+
+	utxo, err := b.wallet.GetUtxo(ctx, op)
+	if err != nil {
+		return nil, err
+	}
+	if utxo.Locked {
+		return nil, base.ErrUtxoLocked
+	}
+	if utxo.Account != lnwallet.DefaultAccountName ||
+		utxo.Confirmations < minConfs || utxo.HasConflictingTx ||
+		b.isImmatureCoinbase(utxo) {
+
+		return nil, base.ErrUtxoNotEligible
+	}
+
+	return utxo, nil
+}
+
+// buildTxIntent constructs a wallet.TxIntent for SendOutputs and
+// CreateSimpleTx calls.
+func (b *BtcWallet) buildTxIntent(ctx context.Context,
+	inputs fn.Set[wire.OutPoint], outputs []*wire.TxOut,
+	feeRate chainfee.SatPerKWeight, minConfs int32, label string,
+	strategy base.CoinSelectionStrategy,
+	dryRun bool) (*base.TxIntent, error) {
+
+	valOutputs := make([]wire.TxOut, len(outputs))
+	for i, out := range outputs {
+		valOutputs[i] = *out
+	}
+
+	feeSatPerKB := btcunit.NewSatPerKVByte(
+		btcutil.Amount(feeRate.FeePerKVByte()),
+	)
+	changeSource := &base.ScopedAccount{
+		KeyScope:    waddrmgr.KeyScopeBIP0086,
+		AccountName: lnwallet.DefaultAccountName,
+	}
+
+	if len(inputs) > 0 {
+		selected := inputs.ToSlice()
+		for _, op := range selected {
+			_, err := b.validateManualSimpleTxUtxo(
+				ctx, op, minConfs,
+			)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		return &base.TxIntent{
+			Outputs:      valOutputs,
+			Inputs:       &base.InputsManual{UTXOs: selected},
+			ChangeSource: changeSource,
+			FeeRate:      feeSatPerKB,
+			Label:        label,
+			DryRun:       dryRun,
+		}, nil
+	}
+
+	utxos, err := b.wallet.ListUnspent(ctx, base.UtxoQuery{
+		Account:  lnwallet.DefaultAccountName,
+		MinConfs: minConfs,
+		MaxConfs: math.MaxInt32,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	eligible := make([]wire.OutPoint, 0, len(utxos))
+	for _, u := range utxos {
+		if !b.isEligibleAutoCoin(ctx, u) {
+			continue
+		}
+		eligible = append(eligible, u.OutPoint)
+	}
+	if len(eligible) == 0 {
+		return nil, insufficientFundsError{}
+	}
+
+	return &base.TxIntent{
+		Outputs: valOutputs,
+		Inputs: &base.InputsPolicy{
+			Strategy: strategy,
+			MinConfs: uint32(minConfs),
+			Source:   &base.CoinSourceUTXOs{UTXOs: eligible},
+		},
+		ChangeSource: changeSource,
+		FeeRate:      feeSatPerKB,
+		Label:        label,
+		DryRun:       dryRun,
+	}, nil
+}
+
+// signAuthoredTx populates witness and signature scripts on every input of an
+// authored wallet tx using the wallet's spendable key vault.
+func (b *BtcWallet) signAuthoredTx(ctx context.Context,
+	authoredTx *txauthor.AuthoredTx) error {
+
+	tx := authoredTx.Tx
+
+	// Build a shared prevout map from authored prevout metadata before
+	// signing any input because BIP-0341 Taproot sighash calculation
+	// commits to the amounts and pkScripts of all tx inputs.
+	prevOutputs := make(map[wire.OutPoint]*wire.TxOut, len(tx.TxIn))
+	for i, txIn := range tx.TxIn {
+		prevOutputs[txIn.PreviousOutPoint] = &wire.TxOut{
+			Value:    int64(authoredTx.PrevInputValues[i]),
+			PkScript: authoredTx.PrevScripts[i],
+		}
+	}
+
+	sigHashes := txscript.NewTxSigHashes(
+		tx, txscript.NewMultiPrevOutFetcher(prevOutputs),
+	)
+	for i, txIn := range tx.TxIn {
+		unlockScript, err := b.wallet.ComputeUnlockingScript(
+			ctx, &base.UnlockingScriptParams{
+				Tx:         tx,
+				InputIndex: i,
+				Output:     prevOutputs[txIn.PreviousOutPoint],
+				SigHashes:  sigHashes,
+				HashType:   txscript.SigHashAll,
+			},
+		)
+		if err != nil {
+			return err
+		}
+		txIn.Witness = unlockScript.Witness
+		txIn.SignatureScript = unlockScript.SigScript
+	}
+
+	return nil
+}
+
+// createTransaction builds and authors an unsigned wallet tx from the caller's
+// outputs, fee rate, confirmation policy, and coin selection strategy.
+func (b *BtcWallet) createTransaction(ctx context.Context,
+	inputs fn.Set[wire.OutPoint], outputs []*wire.TxOut,
+	feeRate chainfee.SatPerKWeight, minConfs int32, label string,
+	strategy base.CoinSelectionStrategy,
+	dryRun bool) (*txauthor.AuthoredTx, error) {
+
+	intent, err := b.buildTxIntent(
+		ctx, inputs, outputs, feeRate, minConfs, label, strategy,
+		dryRun,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return b.wallet.CreateTransaction(ctx, intent)
 }
 
 // SendOutputs funds, signs, and broadcasts a Bitcoin transaction paying out to
-// the specified outputs. In the case the wallet has insufficient funds, or the
-// outputs are non-standard, a non-nil error will be returned.
+// the specified outputs.
 //
 // NOTE: This method requires the global coin selection lock to be held.
 //
@@ -1091,43 +1459,52 @@ func (b *BtcWallet) SendOutputs(inputs fn.Set[wire.OutPoint],
 	minConfs int32, label string,
 	strategy base.CoinSelectionStrategy) (*wire.MsgTx, error) {
 
-	// Convert our fee rate from sat/kw to sat/kb since it's required by
-	// SendOutputs.
-	feeSatPerKB := btcutil.Amount(feeRate.FeePerKVByte())
-
-	// Sanity check outputs.
 	if len(outputs) < 1 {
 		return nil, lnwallet.ErrNoOutputs
 	}
-
-	// Sanity check minConfs.
 	if minConfs < 0 {
 		return nil, lnwallet.ErrInvalidMinconf
 	}
 
-	// Use selected UTXOs if specified, otherwise default selection.
-	if len(inputs) != 0 {
-		return b.wallet.SendOutputsWithInput(
-			outputs, nil, defaultAccount, minConfs, feeSatPerKB,
-			strategy, label, inputs.ToSlice(),
-		)
+	// Validate each output against the default relay fee so dust outputs
+	// match CreateSimpleTx's sentinel error instead of failing coin
+	// selection or broadcast later.
+	for _, output := range outputs {
+		err := txrules.CheckOutput(output, txrules.DefaultRelayFeePerKb)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	return b.wallet.SendOutputs(
-		outputs, nil, defaultAccount, minConfs, feeSatPerKB,
-		strategy, label,
+	ctx := context.Background()
+	authoredTx, err := b.createTransaction(
+		ctx, inputs, outputs, feeRate, minConfs, label, strategy, false,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	// Watch-only wallets hold no private keys for local signing; return the
+	// funded unsigned tx with ErrTxUnsigned so RPCKeyRing can sign each
+	// input via the remote signer before broadcasting.
+	if b.wallet.IsWatchOnly() {
+		return authoredTx.Tx, base.ErrTxUnsigned
+	}
+
+	if err := b.signAuthoredTx(ctx, authoredTx); err != nil {
+		return nil, err
+	}
+
+	if err := b.wallet.Broadcast(ctx, authoredTx.Tx, label); err != nil {
+		return nil, mapRpcclientError(err)
+	}
+
+	return authoredTx.Tx, nil
 }
 
 // CreateSimpleTx creates a Bitcoin transaction paying to the specified
 // outputs. The transaction is not broadcasted to the network, but a new change
-// address might be created in the wallet database. In the case the wallet has
-// insufficient funds, or the outputs are non-standard, an error should be
-// returned. This method also takes the target fee expressed in sat/kw that
-// should be used when crafting the transaction.
-//
-// NOTE: The dryRun argument can be set true to create a tx that doesn't alter
-// the database. A tx created with this set to true SHOULD NOT be broadcasted.
+// address might be created in the wallet database unless dryRun is true.
 //
 // NOTE: This method requires the global coin selection lock to be held.
 //
@@ -1137,26 +1514,14 @@ func (b *BtcWallet) CreateSimpleTx(inputs fn.Set[wire.OutPoint],
 	strategy base.CoinSelectionStrategy, dryRun bool) (
 	*txauthor.AuthoredTx, error) {
 
-	// The fee rate is passed in using units of sat/kw, so we'll convert
-	// this to sat/KB as the CreateSimpleTx method requires this unit.
-	feeSatPerKB := btcutil.Amount(feeRate.FeePerKVByte())
-
-	// Sanity check outputs.
 	if len(outputs) < 1 {
 		return nil, lnwallet.ErrNoOutputs
 	}
-
-	// Sanity check minConfs.
 	if minConfs < 0 {
 		return nil, lnwallet.ErrInvalidMinconf
 	}
 
 	for _, output := range outputs {
-		// When checking an output for things like dusty-ness, we'll
-		// use the default mempool relay fee rather than the target
-		// effective fee rate to ensure accuracy. Otherwise, we may
-		// mistakenly mark small-ish, but not quite dust output as
-		// dust.
 		err := txrules.CheckOutput(
 			output, txrules.DefaultRelayFeePerKb,
 		)
@@ -1165,13 +1530,23 @@ func (b *BtcWallet) CreateSimpleTx(inputs fn.Set[wire.OutPoint],
 		}
 	}
 
-	// Add the optional inputs to the transaction.
-	optFunc := base.WithCustomSelectUtxos(inputs.ToSlice())
-
-	return b.wallet.CreateSimpleTx(
-		nil, defaultAccount, outputs, minConfs, feeSatPerKB,
-		strategy, dryRun, []base.TxCreateOption{optFunc}...,
+	ctx := context.Background()
+	authoredTx, err := b.createTransaction(
+		ctx, inputs, outputs, feeRate, minConfs, "", strategy, dryRun,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	if dryRun || b.wallet.IsWatchOnly() {
+		return authoredTx, nil
+	}
+
+	if err := b.signAuthoredTx(ctx, authoredTx); err != nil {
+		return nil, err
+	}
+
+	return authoredTx, nil
 }
 
 // LeaseOutput locks an output to the given ID, preventing it from being
@@ -1260,14 +1635,8 @@ func witnessAddressType(pkScript []byte) lnwallet.AddressType {
 	}
 }
 
-// ListUnspentWitness returns all unspent outputs which are version 0 witness
-// programs. The 'minConfs' and 'maxConfs' parameters indicate the minimum
-// and maximum number of confirmations an output needs in order to be returned
-// by this method. Passing -1 as 'minConfs' indicates that even unconfirmed
-// outputs should be returned. Using MaxInt32 as 'maxConfs' implies returning
-// all outputs with at least 'minConfs'. The account parameter serves as a
-// filter to retrieve the unspent outputs for a specific account.  When empty,
-// the unspent outputs of all wallet accounts are returned.
+// ListUnspentWitness returns all unspent witness outputs matching the
+// confirmation bounds and optional account filter.
 //
 // NOTE: This method requires the global coin selection lock to be held.
 //
@@ -1275,56 +1644,30 @@ func witnessAddressType(pkScript []byte) lnwallet.AddressType {
 func (b *BtcWallet) ListUnspentWitness(minConfs, maxConfs int32,
 	accountFilter string) ([]*lnwallet.Utxo, error) {
 
-	// First, grab all the unfiltered currently unspent outputs.
-	unspentOutputs, err := b.wallet.ListUnspentDeprecated(
-		minConfs, maxConfs, accountFilter,
-	)
+	ctx := context.Background()
+	unspentOutputs, err := b.wallet.ListUnspent(ctx, base.UtxoQuery{
+		Account:  accountFilter,
+		MinConfs: minConfs,
+		MaxConfs: maxConfs,
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	// Next, we'll run through all the regular outputs, only saving those
-	// which are p2wkh outputs or a p2wsh output nested within a p2sh output.
 	witnessOutputs := make([]*lnwallet.Utxo, 0, len(unspentOutputs))
 	for _, output := range unspentOutputs {
-		pkScript, err := hex.DecodeString(output.ScriptPubKey)
-		if err != nil {
-			return nil, err
+		if !b.isEligibleAutoCoin(ctx, output) {
+			continue
 		}
 
-		// The wallet does not expose the redeem script for P2SH
-		// outputs, so preserve their nested witness mapping.
-		addressType := witnessAddressType(pkScript)
-
-		if addressType == lnwallet.WitnessPubKey ||
-			addressType == lnwallet.NestedWitnessPubKey ||
-			addressType == lnwallet.TaprootPubkey {
-
-			txid, err := chainhash.NewHashFromStr(output.TxID)
-			if err != nil {
-				return nil, err
-			}
-
-			// We'll ensure we properly convert the amount given in
-			// BTC to satoshis.
-			amt, err := btcutil.NewAmount(output.Amount)
-			if err != nil {
-				return nil, err
-			}
-
-			utxo := &lnwallet.Utxo{
-				AddressType: addressType,
-				Value:       amt,
-				PkScript:    pkScript,
-				OutPoint: wire.OutPoint{
-					Hash:  *txid,
-					Index: output.Vout,
-				},
-				Confirmations: output.Confirmations,
-			}
-			witnessOutputs = append(witnessOutputs, utxo)
-		}
-
+		pkScript := output.PkScript
+		witnessOutputs = append(witnessOutputs, &lnwallet.Utxo{
+			AddressType:   witnessAddressType(pkScript),
+			Value:         output.Amount,
+			PkScript:      pkScript,
+			OutPoint:      output.OutPoint,
+			Confirmations: int64(output.Confirmations),
+		})
 	}
 
 	return witnessOutputs, nil
@@ -1361,93 +1704,10 @@ func mapRpcclientError(err error) error {
 }
 
 // PublishTransaction performs cursory validation (dust checks, etc), then
-// finally broadcasts the passed transaction to the Bitcoin network. If
-// publishing the transaction fails, an error describing the reason is returned
-// and mapped to the wallet's internal error types. If the transaction is
-// already published to the network (either in the mempool or chain) no error
-// will be returned.
+// finally broadcasts the passed transaction to the Bitcoin network.
 func (b *BtcWallet) PublishTransaction(tx *wire.MsgTx, label string) error {
-	// For neutrino backend there's no mempool, so we return early by
-	// publishing the transaction.
-	if b.chain.BackEnd() == "neutrino" {
-		err := b.wallet.PublishTransaction(tx, label)
-
-		return mapRpcclientError(err)
-	}
-
-	// For non-neutrino nodes, we will first check whether the transaction
-	// can be accepted by the mempool.
-	// Use a max feerate of 0 means the default value will be used when
-	// testing mempool acceptance. The default max feerate is 0.10 BTC/kvb,
-	// or 10,000 sat/vb.
-	results, err := b.chain.TestMempoolAccept([]*wire.MsgTx{tx}, 0)
-	if err != nil {
-		// If the chain backend doesn't support the mempool acceptance
-		// test RPC, we'll just attempt to publish the transaction.
-		if errors.Is(err, rpcclient.ErrBackendVersion) {
-			log.Warnf("TestMempoolAccept not supported by "+
-				"backend, consider upgrading %s to a newer "+
-				"version", b.chain.BackEnd())
-
-			err := b.wallet.PublishTransaction(tx, label)
-
-			return mapRpcclientError(err)
-		}
-
-		return err
-	}
-
-	// Sanity check that the expected single result is returned.
-	if len(results) != 1 {
-		return fmt.Errorf("expected 1 result from TestMempoolAccept, "+
-			"instead got %v", len(results))
-	}
-
-	result := results[0]
-	log.Debugf("TestMempoolAccept result: %s",
-		lnutils.SpewLogClosure(result))
-
-	// Once mempool check passed, we can publish the transaction.
-	if result.Allowed {
-		err = b.wallet.PublishTransaction(tx, label)
-
-		return mapRpcclientError(err)
-	}
-
-	// If the check failed, there's no need to publish it. We'll handle the
-	// error and return.
-	log.Warnf("Transaction %v not accepted by mempool: %v",
-		tx.TxHash(), result.RejectReason)
-
-	// We need to use the string to create an error type and map it to a
-	// btcwallet error.
-	err = b.chain.MapRPCErr(errors.New(result.RejectReason))
-
-	//nolint:ll
-	// These two errors are ignored inside `PublishTransaction`:
-	// https://github.com/btcsuite/btcwallet/blob/master/wallet/wallet.go#L3763
-	// To keep our current behavior, we need to ignore the same errors
-	// returned from TestMempoolAccept.
-	//
-	// TODO(yy): since `LightningWallet.PublishTransaction` always publish
-	// the same tx twice, we'd always get ErrTxAlreadyInMempool. We should
-	// instead create a new rebroadcaster that monitors the mempool, and
-	// only rebroadcast when the tx is evicted. This way we don't need to
-	// broadcast twice, and can instead return these errors here.
-	switch {
-	// NOTE: In addition to ignoring these errors, we need to call
-	// `PublishTransaction` again because we need to mark the label in the
-	// wallet. We can remove this exception once we have the above TODO
-	// fixed.
-	case errors.Is(err, chain.ErrTxAlreadyInMempool),
-		errors.Is(err, chain.ErrTxAlreadyKnown),
-		errors.Is(err, chain.ErrTxAlreadyConfirmed):
-
-		err := b.wallet.PublishTransaction(tx, label)
-		return mapRpcclientError(err)
-	}
-
-	return mapRpcclientError(err)
+	ctx := context.Background()
+	return mapRpcclientError(b.wallet.Broadcast(ctx, tx, label))
 }
 
 // neutrinoBroadcastMsg is the PackageMsg returned by the neutrino best-effort
@@ -1543,53 +1803,77 @@ func satPerVByteToBTCPerKvB(rate chainfee.SatPerVByte) float64 {
 func (b *BtcWallet) LabelTransaction(hash chainhash.Hash, label string,
 	overwrite bool) error {
 
-	return b.wallet.LabelTransaction(hash, label, overwrite)
-}
-
-// extractBalanceDelta extracts the net balance delta from the PoV of the
-// wallet given a TransactionSummary.
-func extractBalanceDelta(
-	txSummary base.TransactionSummary,
-	tx *wire.MsgTx,
-) (btcutil.Amount, error) {
-	// For each input we debit the wallet's outflow for this transaction,
-	// and for each output we credit the wallet's inflow for this
-	// transaction.
-	var balanceDelta btcutil.Amount
-	for _, input := range txSummary.MyInputs {
-		balanceDelta -= input.PreviousAmount
-	}
-	for _, output := range txSummary.MyOutputs {
-		balanceDelta += btcutil.Amount(tx.TxOut[output.Index].Value)
+	if len(label) == 0 {
+		return wtxmgr.ErrEmptyLabel
 	}
 
-	return balanceDelta, nil
-}
+	ctx := context.Background()
+	if !overwrite {
+		detail, err := b.wallet.GetTx(ctx, hash)
+		if err != nil {
+			if errors.Is(err, base.ErrTxNotFound) {
+				return base.ErrUnknownTransaction
+			}
 
-// getPreviousOutpoints is a helper function which gets the previous
-// outpoints of a transaction.
-func getPreviousOutpoints(wireTx *wire.MsgTx,
-	myInputs []base.TransactionSummaryInput) []lnwallet.PreviousOutPoint {
-
-	// isOurOutput is a map containing the output indices
-	// controlled by the wallet.
-	// Note: We make use of the information in `myInputs` provided
-	// by the `wallet.TransactionSummary` structure that holds
-	// information only if the input/previous_output is controlled by the wallet.
-	isOurOutput := make(map[uint32]bool, len(myInputs))
-	for _, myInput := range myInputs {
-		isOurOutput[myInput.Index] = true
-	}
-
-	previousOutpoints := make([]lnwallet.PreviousOutPoint, len(wireTx.TxIn))
-	for idx, txIn := range wireTx.TxIn {
-		previousOutpoints[idx] = lnwallet.PreviousOutPoint{
-			OutPoint:    txIn.PreviousOutPoint.String(),
-			IsOurOutput: isOurOutput[uint32(idx)],
+			return err
+		}
+		if detail.Label != "" {
+			return base.ErrTxLabelExists
 		}
 	}
 
-	return previousOutpoints
+	err := b.wallet.LabelTx(ctx, hash, label)
+	if errors.Is(err, base.ErrTxNotFound) {
+		return base.ErrUnknownTransaction
+	}
+
+	return err
+}
+
+// walletTxDetailToLnwallet converts a managed wallet.TxDetail into an
+// lnwallet.TransactionDetail.
+func walletTxDetailToLnwallet(
+	detail *base.TxDetail) *lnwallet.TransactionDetail {
+
+	outputs := make([]lnwallet.OutputDetail, len(detail.Outputs))
+	for i, o := range detail.Outputs {
+		outputs[i] = lnwallet.OutputDetail{
+			OutputType:   o.Type,
+			Addresses:    o.Addresses,
+			PkScript:     o.PkScript,
+			OutputIndex:  o.Index,
+			Value:        o.Amount,
+			IsOurAddress: o.IsOurs,
+		}
+	}
+
+	prevOuts := make([]lnwallet.PreviousOutPoint, len(detail.PrevOuts))
+	for i, p := range detail.PrevOuts {
+		prevOuts[i] = lnwallet.PreviousOutPoint{
+			OutPoint:    p.OutPoint.String(),
+			IsOurOutput: p.IsOurs,
+		}
+	}
+
+	res := &lnwallet.TransactionDetail{
+		Hash:              detail.Hash,
+		Value:             detail.Value,
+		NumConfirmations:  detail.Confirmations,
+		TotalFees:         int64(detail.Fee),
+		Timestamp:         detail.ReceivedTime.Unix(),
+		OutputDetails:     outputs,
+		RawTx:             detail.RawTx,
+		Label:             detail.Label,
+		PreviousOutpoints: prevOuts,
+	}
+	if detail.Block != nil {
+		hashCopy := detail.Block.Hash
+		res.BlockHash = &hashCopy
+		res.BlockHeight = detail.Block.Height
+		res.Timestamp = detail.Block.Timestamp
+	}
+
+	return res
 }
 
 // GetTransactionDetails returns details of a transaction given its
@@ -1597,179 +1881,17 @@ func getPreviousOutpoints(wireTx *wire.MsgTx,
 func (b *BtcWallet) GetTransactionDetails(
 	txHash *chainhash.Hash) (*lnwallet.TransactionDetail, error) {
 
-	// Grab the best block the wallet knows of, we'll use this to calculate
-	// # of confirmations shortly below.
-	bestBlock := b.wallet.SyncedTo()
-	currentHeight := bestBlock.Height
-	tx, err := b.wallet.GetTransaction(*txHash)
+	detail, err := b.wallet.GetTx(context.Background(), *txHash)
 	if err != nil {
+		if errors.Is(err, base.ErrTxNotFound) {
+			return nil, fmt.Errorf("%w: txid %v", base.ErrNoTx,
+				txHash)
+		}
+
 		return nil, err
 	}
 
-	// For both confirmed and unconfirmed transactions, create a
-	// TransactionDetail which re-packages the data returned by the base
-	// wallet.
-	if tx.Confirmations > 0 {
-		txDetails, err := minedTransactionsToDetails(
-			currentHeight,
-			base.Block{
-				Transactions: []base.TransactionSummary{
-					tx.Summary,
-				},
-				Hash:      tx.BlockHash,
-				Height:    tx.Height,
-				Timestamp: tx.Summary.Timestamp},
-			b.netParams,
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		return txDetails[0], nil
-	}
-
-	return unminedTransactionsToDetail(tx.Summary, b.netParams)
-}
-
-// minedTransactionsToDetails is a helper function which converts a summary
-// information about mined transactions to a TransactionDetail.
-func minedTransactionsToDetails(
-	currentHeight int32,
-	block base.Block,
-	chainParams *chaincfg.Params,
-) ([]*lnwallet.TransactionDetail, error) {
-
-	details := make([]*lnwallet.TransactionDetail, 0, len(block.Transactions))
-	for _, tx := range block.Transactions {
-		wireTx := &wire.MsgTx{}
-		txReader := bytes.NewReader(tx.Transaction)
-
-		if err := wireTx.Deserialize(txReader); err != nil {
-			return nil, err
-		}
-
-		// isOurAddress is a map containing the output indices
-		// controlled by the wallet.
-		// Note: We make use of the information in `MyOutputs` provided
-		// by the `wallet.TransactionSummary` structure that holds
-		// information only if the output is controlled by the wallet.
-		isOurAddress := make(map[int]bool, len(tx.MyOutputs))
-		for _, o := range tx.MyOutputs {
-			isOurAddress[int(o.Index)] = true
-		}
-
-		var outputDetails []lnwallet.OutputDetail
-		for i, txOut := range wireTx.TxOut {
-			var addresses []address.Address
-			sc, outAddresses, _, err := txscript.ExtractPkScriptAddrs(
-				txOut.PkScript, chainParams,
-			)
-			if err == nil {
-				// Add supported addresses.
-				addresses = outAddresses
-			}
-
-			outputDetails = append(outputDetails, lnwallet.OutputDetail{
-				OutputType:   sc,
-				Addresses:    addresses,
-				PkScript:     txOut.PkScript,
-				OutputIndex:  i,
-				Value:        btcutil.Amount(txOut.Value),
-				IsOurAddress: isOurAddress[i],
-			})
-		}
-
-		previousOutpoints := getPreviousOutpoints(wireTx, tx.MyInputs)
-
-		txDetail := &lnwallet.TransactionDetail{
-			Hash:              *tx.Hash,
-			NumConfirmations:  currentHeight - block.Height + 1,
-			BlockHash:         block.Hash,
-			BlockHeight:       block.Height,
-			Timestamp:         block.Timestamp,
-			TotalFees:         int64(tx.Fee),
-			OutputDetails:     outputDetails,
-			RawTx:             tx.Transaction,
-			Label:             tx.Label,
-			PreviousOutpoints: previousOutpoints,
-		}
-
-		balanceDelta, err := extractBalanceDelta(tx, wireTx)
-		if err != nil {
-			return nil, err
-		}
-		txDetail.Value = balanceDelta
-
-		details = append(details, txDetail)
-	}
-
-	return details, nil
-}
-
-// unminedTransactionsToDetail is a helper function which converts a summary
-// for an unconfirmed transaction to a transaction detail.
-func unminedTransactionsToDetail(
-	summary base.TransactionSummary,
-	chainParams *chaincfg.Params,
-) (*lnwallet.TransactionDetail, error) {
-
-	wireTx := &wire.MsgTx{}
-	txReader := bytes.NewReader(summary.Transaction)
-
-	if err := wireTx.Deserialize(txReader); err != nil {
-		return nil, err
-	}
-
-	// isOurAddress is a map containing the output indices controlled by
-	// the wallet.
-	// Note: We make use of the information in `MyOutputs` provided
-	// by the `wallet.TransactionSummary` structure that holds information
-	// only if the output is controlled by the wallet.
-	isOurAddress := make(map[int]bool, len(summary.MyOutputs))
-	for _, o := range summary.MyOutputs {
-		isOurAddress[int(o.Index)] = true
-	}
-
-	var outputDetails []lnwallet.OutputDetail
-	for i, txOut := range wireTx.TxOut {
-		var addresses []address.Address
-		sc, outAddresses, _, err := txscript.ExtractPkScriptAddrs(
-			txOut.PkScript, chainParams,
-		)
-		if err == nil {
-			// Add supported addresses.
-			addresses = outAddresses
-		}
-
-		outputDetails = append(outputDetails, lnwallet.OutputDetail{
-			OutputType:   sc,
-			Addresses:    addresses,
-			PkScript:     txOut.PkScript,
-			OutputIndex:  i,
-			Value:        btcutil.Amount(txOut.Value),
-			IsOurAddress: isOurAddress[i],
-		})
-	}
-
-	previousOutpoints := getPreviousOutpoints(wireTx, summary.MyInputs)
-
-	txDetail := &lnwallet.TransactionDetail{
-		Hash:              *summary.Hash,
-		TotalFees:         int64(summary.Fee),
-		Timestamp:         summary.Timestamp,
-		OutputDetails:     outputDetails,
-		RawTx:             summary.Transaction,
-		Label:             summary.Label,
-		PreviousOutpoints: previousOutpoints,
-	}
-
-	balanceDelta, err := extractBalanceDelta(summary, wireTx)
-	if err != nil {
-		return nil, err
-	}
-	txDetail.Value = balanceDelta
-
-	return txDetail, nil
+	return walletTxDetailToLnwallet(detail), nil
 }
 
 // transactionDetailsPage applies the requested offset and limit to a set of
@@ -1787,9 +1909,6 @@ func transactionDetailsPage(txDetails []*lnwallet.TransactionDetail,
 
 	end := total
 	if maxTransactions != 0 {
-		// Compare the limit to the remaining count. This avoids adding
-		// caller-controlled values before deciding whether to clamp the
-		// requested end.
 		limit := uint64(maxTransactions)
 		remaining := total - first
 		if limit < remaining {
@@ -1797,27 +1916,13 @@ func transactionDetailsPage(txDetails []*lnwallet.TransactionDetail,
 		}
 	}
 
-	// Both bounds are no greater than len(txDetails), so these conversions
-	// are safe on both 32-bit and 64-bit platforms.
 	page := txDetails[int(first):int(end)]
 
 	return page, first, end - 1
 }
 
 // ListTransactionDetails returns a list of all transactions which are relevant
-// to the wallet over [startHeight;endHeight]. To include unconfirmed
-// transactions, endHeight should be set to the special value -1. This will
-// return transactions from the tip of the chain until the start height
-// (inclusive) and unconfirmed transactions. The account parameter serves as
-// a filter to retrieve the transactions relevant to a specific account. When
-// empty, transactions of all wallet accounts are returned.
-//
-// The returned confirmed transactions are ordered from the oldest to the
-// newest when startHeight is not greater than endHeight. If startHeight is
-// greater than endHeight, the blocks are read in reverse and the confirmed
-// transactions are ordered from the newest to the oldest instead. Unconfirmed
-// transactions always come last. Pagination (indexOffset/maxTransactions) is
-// applied over this ordering. Any presentation ordering is left to the caller.
+// to the wallet over [startHeight;endHeight].
 //
 // This is a part of the WalletController interface.
 func (b *BtcWallet) ListTransactionDetails(startHeight, endHeight int32,
@@ -1825,42 +1930,22 @@ func (b *BtcWallet) ListTransactionDetails(startHeight, endHeight int32,
 	maxTransactions uint32) ([]*lnwallet.TransactionDetail, uint64, uint64,
 	error) {
 
-	// Grab the best block the wallet knows of, we'll use this to calculate
-	// # of confirmations shortly below.
-	bestBlock := b.wallet.SyncedTo()
-	currentHeight := bestBlock.Height
-
-	// We'll attempt to find all transactions from start to end height.
-	start := base.NewBlockIdentifierFromHeight(startHeight)
-	stop := base.NewBlockIdentifierFromHeight(endHeight)
-	txns, err := b.wallet.GetTransactions(start, stop, accountFilter, nil)
+	ctx := context.Background()
+	txns, err := b.wallet.ListTxns(ctx, base.TxQuery{
+		StartHeight: startHeight,
+		EndHeight:   endHeight,
+		Account:     accountFilter,
+	})
 	if err != nil {
 		return nil, 0, 0, err
 	}
 
-	txDetails := make([]*lnwallet.TransactionDetail, 0,
-		len(txns.MinedTransactions)+len(txns.UnminedTransactions))
-
-	// For both confirmed and unconfirmed transactions, create a
-	// TransactionDetail which re-packages the data returned by the base
-	// wallet.
-	for _, blockPackage := range txns.MinedTransactions {
-		details, err := minedTransactionsToDetails(
-			currentHeight, blockPackage, b.netParams,
-		)
-		if err != nil {
-			return nil, 0, 0, err
+	txDetails := make([]*lnwallet.TransactionDetail, 0, len(txns))
+	for _, tx := range txns {
+		if tx.Status != base.TxStatusPublished {
+			continue
 		}
-
-		txDetails = append(txDetails, details...)
-	}
-	for _, tx := range txns.UnminedTransactions {
-		detail, err := unminedTransactionsToDetail(tx, b.netParams)
-		if err != nil {
-			return nil, 0, 0, err
-		}
-
-		txDetails = append(txDetails, detail)
+		txDetails = append(txDetails, walletTxDetailToLnwallet(tx))
 	}
 
 	page, firstIndex, lastIndex := transactionDetailsPage(
@@ -1870,103 +1955,124 @@ func (b *BtcWallet) ListTransactionDetails(startHeight, endHeight int32,
 	return page, firstIndex, lastIndex, nil
 }
 
-// txSubscriptionClient encapsulates the transaction notification client from
-// the base wallet. Notifications received from the client will be proxied over
-// two distinct channels.
+// txSubscriptionClient adapts Wallet.SubscribeTxns events to the two-channel
+// lnwallet.TransactionSubscription interface.
 type txSubscriptionClient struct {
-	txClient base.TransactionNotificationsClient
+	events       <-chan *base.TxEvent
+	cancelStream func()
 
 	confirmed   chan *lnwallet.TransactionDetail
 	unconfirmed chan *lnwallet.TransactionDetail
 
-	w ManagedWallet
-
 	wg   sync.WaitGroup
 	quit chan struct{}
+	once sync.Once
 }
 
 // ConfirmedTransactions returns a channel which will be sent on as new
 // relevant transactions are confirmed.
-//
-// This is part of the TransactionSubscription interface.
-func (t *txSubscriptionClient) ConfirmedTransactions() chan *lnwallet.TransactionDetail {
+func (t *txSubscriptionClient) ConfirmedTransactions() chan *lnwallet.
+	TransactionDetail {
+
 	return t.confirmed
 }
 
 // UnconfirmedTransactions returns a channel which will be sent on as
 // new relevant transactions are seen within the network.
-//
-// This is part of the TransactionSubscription interface.
-func (t *txSubscriptionClient) UnconfirmedTransactions() chan *lnwallet.TransactionDetail {
+func (t *txSubscriptionClient) UnconfirmedTransactions() chan *lnwallet.
+	TransactionDetail {
+
 	return t.unconfirmed
 }
 
 // Cancel finalizes the subscription, cleaning up any resources allocated.
-//
-// This is part of the TransactionSubscription interface.
 func (t *txSubscriptionClient) Cancel() {
-	close(t.quit)
-	t.wg.Wait()
-
-	t.txClient.Done()
+	t.once.Do(func() {
+		close(t.quit)
+		t.cancelStream()
+		t.wg.Wait()
+	})
 }
 
-// notificationProxier proxies the notifications received by the underlying
-// wallet's notification client to a higher-level TransactionSubscription
-// client.
+// forwardTxDetail deduplicates repeated Wallet.SubscribeTxns observations for
+// the same unconfirmed or block-confirmed state and forwards state transitions
+// onto the subscription channels. It returns false when t.quit closes.
+func (t *txSubscriptionClient) forwardTxDetail(
+	detail *lnwallet.TransactionDetail,
+	seenUnconfirmed map[chainhash.Hash]struct{},
+	seenConfirmed map[chainhash.Hash]chainhash.Hash) bool {
+
+	if detail.BlockHash != nil {
+		// Defer confirmed delivery if a block-attached observation was
+		// recorded above the wallet's current synced checkpoint; it has
+		// zero confirmations until the checkpoint catches up.
+		if detail.NumConfirmations <= 0 {
+			return true
+		}
+
+		prevBlock, seen := seenConfirmed[detail.Hash]
+		if seen && prevBlock == *detail.BlockHash {
+			return true
+		}
+
+		delete(seenUnconfirmed, detail.Hash)
+		seenConfirmed[detail.Hash] = *detail.BlockHash
+
+		select {
+		case t.confirmed <- detail:
+			return true
+		case <-t.quit:
+			return false
+		}
+	}
+
+	if _, seen := seenUnconfirmed[detail.Hash]; seen {
+		return true
+	}
+
+	delete(seenConfirmed, detail.Hash)
+	seenUnconfirmed[detail.Hash] = struct{}{}
+
+	select {
+	case t.unconfirmed <- detail:
+		return true
+	case <-t.quit:
+		return false
+	}
+}
+
+// notificationProxier forwards Wallet.SubscribeTxns events onto the confirmed
+// and unconfirmed notification channels while deduplicating repeated
+// observations of the same tx state.
 func (t *txSubscriptionClient) notificationProxier() {
 	defer t.wg.Done()
 
-out:
+	seenUnconfirmed := make(map[chainhash.Hash]struct{})
+	seenConfirmed := make(map[chainhash.Hash]chainhash.Hash)
+
 	for {
 		select {
-		case txNtfn := <-t.txClient.C:
-			// TODO(roasbeef): handle detached blocks
-			currentHeight := t.w.SyncedTo().Height
+		case txEvent, ok := <-t.events:
+			if !ok {
+				return
+			}
+			if txEvent == nil || txEvent.Detail == nil {
+				continue
+			}
+			if txEvent.Detail.Status != base.TxStatusPublished {
+				continue
+			}
 
-			// Launch a goroutine to re-package and send
-			// notifications for any newly confirmed transactions.
-			//nolint:ll
-			go func(txNtfn *base.TransactionNotifications) {
-				for _, block := range txNtfn.AttachedBlocks {
-					details, err := minedTransactionsToDetails(
-						currentHeight, block,
-						t.w.ChainParams(),
-					)
-					if err != nil {
-						continue
-					}
+			detail := walletTxDetailToLnwallet(txEvent.Detail)
+			if !t.forwardTxDetail(
+				detail, seenUnconfirmed, seenConfirmed,
+			) {
 
-					for _, d := range details {
-						select {
-						case t.confirmed <- d:
-						case <-t.quit:
-							return
-						}
-					}
-				}
-			}(txNtfn)
+				return
+			}
 
-			// Launch a goroutine to re-package and send
-			// notifications for any newly unconfirmed transactions.
-			go func(txNtfn *base.TransactionNotifications) {
-				for _, tx := range txNtfn.UnminedTransactions {
-					detail, err := unminedTransactionsToDetail(
-						tx, t.w.ChainParams(),
-					)
-					if err != nil {
-						continue
-					}
-
-					select {
-					case t.unconfirmed <- detail:
-					case <-t.quit:
-						return
-					}
-				}
-			}(txNtfn)
 		case <-t.quit:
-			break out
+			return
 		}
 	}
 }
@@ -1977,15 +2083,20 @@ out:
 // blocks.
 //
 // This is a part of the WalletController interface.
-func (b *BtcWallet) SubscribeTransactions() (lnwallet.TransactionSubscription, error) {
-	walletClient := b.wallet.NotificationServer().TransactionNotifications()
+func (b *BtcWallet) SubscribeTransactions() (lnwallet.TransactionSubscription,
+	error) {
+
+	events, cancel, err := b.wallet.SubscribeTxns(context.Background())
+	if err != nil {
+		return nil, err
+	}
 
 	txClient := &txSubscriptionClient{
-		txClient:    walletClient,
-		confirmed:   make(chan *lnwallet.TransactionDetail),
-		unconfirmed: make(chan *lnwallet.TransactionDetail),
-		w:           b.wallet,
-		quit:        make(chan struct{}),
+		events:       events,
+		cancelStream: cancel,
+		confirmed:    make(chan *lnwallet.TransactionDetail, 64),
+		unconfirmed:  make(chan *lnwallet.TransactionDetail, 64),
+		quit:         make(chan struct{}),
 	}
 	txClient.wg.Add(1)
 	go txClient.notificationProxier()
@@ -1993,127 +2104,84 @@ func (b *BtcWallet) SubscribeTransactions() (lnwallet.TransactionSubscription, e
 	return txClient, nil
 }
 
-// IsSynced returns a boolean indicating if from the PoV of the wallet, it has
-// fully synced to the current best block in the main chain.
-//
-// This is a part of the WalletController interface.
-func (b *BtcWallet) IsSynced() (bool, int64, error) {
-	// Grab the best chain state the wallet is currently aware of.
-	syncState := b.wallet.SyncedTo()
+// checkWalletSynced evaluates whether a wallet sync snapshot reports live tip
+// sync within the 2-hour freshness window, fetching the best chain header
+// timestamp while the wallet is still catching up.
+func checkWalletSynced(info *base.Info,
+	chainSrc chain.Interface) (bool, int64, error) {
 
-	// We'll also extract the current best wallet timestamp so the caller
-	// can get an idea of where we are in the sync timeline.
-	bestTimestamp := syncState.Timestamp.Unix()
-
-	// Next, query the chain backend to grab the info about the tip of the
-	// main chain.
-	bestHash, bestHeight, err := b.cfg.ChainSource.GetBestBlock()
-	if err != nil {
-		return false, 0, err
-	}
-
-	// Make sure the backing chain has been considered synced first.
-	if !b.wallet.ChainSynced() {
-		bestHeader, err := b.cfg.ChainSource.GetBlockHeader(bestHash)
+	syncState := info.SyncedTo
+	if !info.Synced {
+		bestHash, _, err := chainSrc.GetBestBlock()
 		if err != nil {
 			return false, 0, err
 		}
-		bestTimestamp = bestHeader.Timestamp.Unix()
-		return false, bestTimestamp, nil
+		bestHeader, err := chainSrc.GetBlockHeader(bestHash)
+		if err != nil {
+			return false, 0, err
+		}
+
+		return false, bestHeader.Timestamp.Unix(), nil
 	}
 
-	// The wallet is only synced if its full block stamp matches the chain
-	// source. Comparing the height alone can produce a false positive while
-	// a reorg replaces a block at the same height, or while the wallet is
-	// rolling back from a tip ahead of the chain source.
-	if syncState.Height != bestHeight || syncState.Hash != *bestHash {
-		return false, bestTimestamp, nil
-	}
-
-	// If the wallet is on par with the current best chain tip, then we
-	// still may not yet be synced as the chain backend may still be
-	// catching up to the main chain. So we'll grab the block header in
-	// order to make a guess based on the current time stamp.
-	blockHeader, err := b.cfg.ChainSource.GetBlockHeader(bestHash)
+	bestTimestamp := syncState.Timestamp.Unix()
+	blockHeader, err := chainSrc.GetBlockHeader(&syncState.Hash)
 	if err != nil {
 		return false, 0, err
 	}
 
-	// If the timestamp on the best header is more than 2 hours in the
-	// past, then we're not yet synced.
-	minus24Hours := time.Now().Add(-2 * time.Hour)
-	if blockHeader.Timestamp.Before(minus24Hours) {
+	minus2Hours := time.Now().Add(-2 * time.Hour)
+	if blockHeader.Timestamp.Before(minus2Hours) {
 		return false, bestTimestamp, nil
 	}
 
 	return true, bestTimestamp, nil
 }
 
+// IsSynced returns a boolean indicating if from the PoV of the wallet, it has
+// fully synced to the current best block in the main chain.
+//
+// This is a part of the WalletController interface.
+func (b *BtcWallet) IsSynced() (bool, int64, error) {
+	info, err := b.wallet.Info(context.Background())
+	if err != nil {
+		return false, 0, err
+	}
+
+	return checkWalletSynced(info, b.chain)
+}
+
 // GetRecoveryInfo returns a boolean indicating whether the wallet is started
-// in recovery mode. It also returns a float64, ranging from 0 to 1,
-// representing the recovery progress made so far.
+// in recovery mode and a progress ratio in [0, 1].
 //
 // This is a part of the WalletController interface.
 func (b *BtcWallet) GetRecoveryInfo() (bool, float64, error) {
 	isRecoveryMode := true
 	progress := float64(0)
 
-	// A zero value in RecoveryWindow indicates there is no trigger of
-	// recovery mode.
 	if b.cfg.RecoveryWindow == 0 {
-		isRecoveryMode = false
-		return isRecoveryMode, progress, nil
+		return false, progress, nil
 	}
 
-	// Query the wallet's birthday block from db.
-	birthdayBlock, err := b.wallet.BirthdayBlock()
-	if err != nil {
-		// The wallet won't start until the backend is synced, thus the birthday
-		// block won't be set and this particular error will be returned. We'll
-		// catch this error and return a progress of 0 instead.
-		if waddrmgr.IsError(err, waddrmgr.ErrBirthdayBlockNotSet) {
-			return isRecoveryMode, progress, nil
-		}
-
-		return isRecoveryMode, progress, err
-	}
-
-	// Grab the best chain state the wallet is currently aware of.
-	syncState := b.wallet.SyncedTo()
-
-	// Next, query the chain backend to grab the info about the tip of the
-	// main chain.
-	//
-	// NOTE: The actual recovery process is handled by the btcsuite/btcwallet.
-	// The process purposefully doesn't update the best height. It might create
-	// a small difference between the height queried here and the height used
-	// in the recovery process, ie, the bestHeight used here might be greater,
-	// showing the recovery being unfinished while it's actually done. However,
-	// during a wallet rescan after the recovery, the wallet's synced height
-	// will catch up and this won't be an issue.
-	_, bestHeight, err := b.cfg.ChainSource.GetBestBlock()
+	info, err := b.wallet.Info(context.Background())
 	if err != nil {
 		return isRecoveryMode, progress, err
 	}
 
-	// The birthday block height might be greater than the current synced height
-	// in a newly restored wallet, and might be greater than the chain tip if a
-	// rollback happens. In that case, we will return zero progress here.
+	birthdayBlock := info.BirthdayBlock
+	syncState := info.SyncedTo
+
+	_, bestHeight, err := b.chain.GetBestBlock()
+	if err != nil {
+		return isRecoveryMode, progress, err
+	}
+
 	if syncState.Height < birthdayBlock.Height ||
 		bestHeight < birthdayBlock.Height {
 
 		return isRecoveryMode, progress, nil
 	}
 
-	// progress is the ratio of the [number of blocks processed] over the [total
-	// number of blocks] needed in a recovery mode, ranging from 0 to 1, in
-	// which,
-	// - total number of blocks is the current chain's best height minus the
-	//   wallet's birthday height plus 1.
-	// - number of blocks processed is the wallet's synced height minus its
-	//   birthday height plus 1.
-	// - If the wallet is born very recently, the bestHeight can be equal to
-	//   the birthdayBlock.Height, and it will recovery instantly.
 	progress = float64(syncState.Height-birthdayBlock.Height+1) /
 		float64(bestHeight-birthdayBlock.Height+1)
 
@@ -2124,50 +2192,42 @@ func (b *BtcWallet) GetRecoveryInfo() (bool, float64, error) {
 // by the passed transaction hash. If the transaction can't be found, then a
 // nil pointer is returned.
 func (b *BtcWallet) FetchTx(txHash chainhash.Hash) (*wire.MsgTx, error) {
-	tx, err := b.wallet.GetTransaction(txHash)
+	detail, err := b.wallet.GetTx(context.Background(), txHash)
 	if err != nil {
+		// Honor the WalletController.FetchTx contract by mapping a
+		// missing wallet tx record to (nil, nil) instead of surfacing
+		// btcwallet's ErrTxNotFound sentinel.
+		if errors.Is(err, base.ErrTxNotFound) {
+			return nil, nil
+		}
+
 		return nil, err
 	}
 
-	return tx.Summary.Tx, nil
+	msgTx := wire.NewMsgTx(2)
+	if err := msgTx.Deserialize(bytes.NewReader(detail.RawTx)); err != nil {
+		return nil, err
+	}
+
+	return msgTx, nil
 }
 
 // RemoveDescendants attempts to remove any transaction from the wallet's tx
 // store (that may be unconfirmed) that spends outputs created by the passed
-// transaction. This remove propagates recursively down the chain of descendent
-// transactions.
+// transaction.
 func (b *BtcWallet) RemoveDescendants(tx *wire.MsgTx) error {
-	return b.wallet.RemoveDescendants(tx)
+	err := b.wallet.DeleteUnconfirmedTx(context.Background(), tx.TxHash())
+	if errors.Is(err, base.ErrTxNotFound) ||
+		errors.Is(err, base.ErrTxNotUnconfirmed) {
+
+		return nil
+	}
+
+	return err
 }
 
-// CheckMempoolAcceptance is a wrapper around `TestMempoolAccept` which checks
-// the mempool acceptance of a transaction.
+// CheckMempoolAcceptance checks the mempool acceptance of a tx via the managed
+// wallet's chain backend.
 func (b *BtcWallet) CheckMempoolAcceptance(tx *wire.MsgTx) error {
-	// Use a max feerate of 0 means the default value will be used when
-	// testing mempool acceptance. The default max feerate is 0.10 BTC/kvb,
-	// or 10,000 sat/vb.
-	results, err := b.chain.TestMempoolAccept([]*wire.MsgTx{tx}, 0)
-	if err != nil {
-		return err
-	}
-
-	// Sanity check that the expected single result is returned.
-	if len(results) != 1 {
-		return fmt.Errorf("expected 1 result from TestMempoolAccept, "+
-			"instead got %v", len(results))
-	}
-
-	result := results[0]
-	log.Debugf("TestMempoolAccept result: %s",
-		lnutils.SpewLogClosure(result))
-
-	// Mempool check failed, we now map the reject reason to a proper RPC
-	// error and return it.
-	if !result.Allowed {
-		err := b.chain.MapRPCErr(errors.New(result.RejectReason))
-
-		return fmt.Errorf("mempool rejection: %w", err)
-	}
-
-	return nil
+	return b.wallet.CheckMempoolAcceptance(context.Background(), tx)
 }

@@ -111,14 +111,14 @@ func (w *mockWalletController) IsOurAddress(address.Address) bool {
 
 // AddressInfo currently returns a dummy value.
 func (w *mockWalletController) AddressInfo(
-	address.Address) (waddrmgr.ManagedAddress, error) {
+	address.Address) (*base.AddressInfo, error) {
 
 	return nil, nil
 }
 
 // ListAccounts currently returns a dummy value.
 func (w *mockWalletController) ListAccounts(string,
-	*waddrmgr.KeyScope) ([]*waddrmgr.AccountProperties, error) {
+	*waddrmgr.KeyScope) ([]*base.AccountInfo, error) {
 
 	return nil, nil
 }
@@ -137,14 +137,14 @@ func (w *mockWalletController) ListAddresses(string,
 
 // CreateAccount currently returns a dummy value.
 func (w *mockWalletController) CreateAccount(waddrmgr.KeyScope,
-	string) (*waddrmgr.AccountProperties, error) {
+	string) (*base.AccountInfo, error) {
 
 	return nil, nil
 }
 
 // ImportAccount currently returns a dummy value.
 func (w *mockWalletController) ImportAccount(string, *hdkeychain.ExtendedKey,
-	uint32, *waddrmgr.AddressType, bool) (*waddrmgr.AccountProperties,
+	uint32, *waddrmgr.AddressType, bool) (*base.AccountInfo,
 	[]address.Address, []address.Address, error) {
 
 	return nil, nil, nil, nil
@@ -159,7 +159,7 @@ func (w *mockWalletController) ImportPublicKey(*btcec.PublicKey,
 
 // ImportTaprootScript currently returns a dummy value.
 func (w *mockWalletController) ImportTaprootScript(waddrmgr.KeyScope,
-	*waddrmgr.Tapscript) (waddrmgr.ManagedAddress, error) {
+	*waddrmgr.Tapscript) (*base.AddressInfo, error) {
 
 	return nil, nil
 }
@@ -237,8 +237,7 @@ func (w *mockWalletController) ListLeasedOutputs() (
 // FundPsbt currently does nothing.
 func (w *mockWalletController) FundPsbt(*psbt.Packet, int32,
 	chainfee.SatPerKWeight, string, *waddrmgr.KeyScope,
-	base.CoinSelectionStrategy, func(utxo wtxmgr.Credit) bool) (int32,
-	error) {
+	base.CoinSelectionStrategy, func(utxo base.Utxo) bool) (int32, error) {
 
 	return 0, nil
 }

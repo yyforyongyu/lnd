@@ -6,17 +6,18 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/btcsuite/btcwallet/pkg/btcunit"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
-	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lnwallet"
@@ -80,72 +81,225 @@ func (b *BtcWallet) FundPsbt(packet *psbt.Packet, minConfs int32,
 	feeRate chainfee.SatPerKWeight, accountName string,
 	changeScope *waddrmgr.KeyScope,
 	strategy wallet.CoinSelectionStrategy,
-	allowUtxo func(wtxmgr.Credit) bool) (int32, error) {
+	allowUtxo func(wallet.Utxo) bool) (int32, error) {
 
-	// The fee rate is passed in using units of sat/kw, so we'll convert
-	// this to sat/KB as the CreateSimpleTx method requires this unit.
-	feeSatPerKB := btcutil.Amount(feeRate.FeePerKVByte())
+	if minConfs < 0 {
+		return 0, lnwallet.ErrInvalidMinconf
+	}
+	if err := psbt.VerifyInputOutputLen(packet, false, false); err != nil {
+		return 0, err
+	}
 
-	var (
-		keyScope   *waddrmgr.KeyScope
-		accountNum uint32
+	ctx := context.Background()
+	feeSatPerKB := btcunit.NewSatPerKVByte(
+		btcutil.Amount(feeRate.FeePerKVByte()),
 	)
 
+	var changeSource *wallet.ScopedAccount
 	switch accountName {
-	// For default accounts and single imported public keys, we'll provide a
-	// nil key scope to FundPsbt, allowing it to select inputs from all
-	// scopes (NP2WKH, P2WKH, P2TR). By default, the change key scope for
-	// these accounts will be P2WKH.
-	case lnwallet.DefaultAccountName:
-		if changeScope == nil {
-			changeScope = &waddrmgr.KeyScopeBIP0084
+	case lnwallet.DefaultAccountName, waddrmgr.ImportedAddrAccountName:
+		scope := waddrmgr.KeyScopeBIP0084
+		if changeScope != nil {
+			scope = *changeScope
+		}
+		changeSource = &wallet.ScopedAccount{
+			KeyScope:    scope,
+			AccountName: lnwallet.DefaultAccountName,
 		}
 
-		accountNum = defaultAccount
-
-	case waddrmgr.ImportedAddrAccountName:
-		if changeScope == nil {
-			changeScope = &waddrmgr.KeyScopeBIP0084
-		}
-
-		accountNum = importedAccount
-
-	// Otherwise, map the account name to its key scope and internal account
-	// number to only select inputs from said account. No change key scope
-	// should have been specified as a custom account should only have one
-	// key scope. Providing a change key scope would break this assumption
-	// and lead to non-deterministic behavior by using a different change
-	// key scope than the custom account key scope. The change key scope
-	// will always be the same as the coin selection.
 	default:
 		if changeScope != nil {
 			return 0, fmt.Errorf("couldn't select a " +
 				"custom change type for custom accounts")
 		}
 
-		scope, account, err := b.lookupFirstCustomAccount(accountName)
+		scope, err := b.lookupFirstCustomAccountScope(ctx, accountName)
 		if err != nil {
 			return 0, err
 		}
-		keyScope = &scope
-		changeScope = keyScope
-		accountNum = account
+		changeSource = &wallet.ScopedAccount{
+			KeyScope:    scope,
+			AccountName: accountName,
+		}
 	}
 
-	var opts []wallet.TxCreateOption
-	if changeScope != nil {
-		opts = append(opts, wallet.WithCustomChangeScope(changeScope))
-	}
-	if allowUtxo != nil {
-		opts = append(opts, wallet.WithUtxoFilter(allowUtxo))
+	intent := &wallet.FundIntent{
+		Packet:       packet,
+		FeeRate:      feeSatPerKB,
+		ChangeSource: changeSource,
+		NoLease:      true,
 	}
 
-	// Let the wallet handle coin selection and/or fee estimation based on
-	// the partial TX information in the packet.
-	return b.wallet.FundPsbtDeprecated(
-		packet, keyScope, minConfs, accountNum, feeSatPerKB,
-		strategy, opts...,
-	)
+	// When no inputs are pre-populated in the packet, select from all
+	// eligible witness UTXOs belonging to the requested account across key
+	// scopes, applying any caller-supplied UTXO filter.
+	if len(packet.UnsignedTx.TxIn) == 0 {
+		utxos, err := b.wallet.ListUnspent(ctx, wallet.UtxoQuery{
+			Account:  accountName,
+			MinConfs: minConfs,
+			MaxConfs: math.MaxInt32,
+		})
+		if err != nil {
+			return 0, err
+		}
+
+		eligible := make([]wire.OutPoint, 0, len(utxos))
+		for _, u := range utxos {
+			if !b.isEligibleAutoCoin(ctx, u) {
+				continue
+			}
+			if allowUtxo != nil && !allowUtxo(*u) {
+				continue
+			}
+
+			eligible = append(eligible, u.OutPoint)
+		}
+		if len(eligible) == 0 {
+			return 0, insufficientFundsError{}
+		}
+
+		intent.Policy = &wallet.InputsPolicy{
+			Strategy: strategy,
+			MinConfs: uint32(minConfs),
+			Source: &wallet.CoinSourceUTXOs{
+				UTXOs: eligible,
+			},
+		}
+	}
+
+	result, err := b.wallet.FundPsbt(ctx, intent)
+	if err != nil {
+		return 0, err
+	}
+
+	*packet = *result.Packet
+
+	return result.ChangeIndex, nil
+}
+
+// isNonMatchingOriginErr reports whether err indicates that rawPath belongs to
+// an absent, watch-only, or invalid-child co-signer key rather than an
+// operational Store or vault failure.
+func isNonMatchingOriginErr(err error) bool {
+	return keychain.IsAccountNotFoundErr(err) ||
+		errors.Is(err, wallet.ErrWatchOnlyAccount) ||
+		errors.Is(err, hdkeychain.ErrInvalidChild)
+}
+
+// psbtOriginMatch captures the resolved wallet path, base public key, and
+// computed tweak for a spendable PSBT origin owned by this wallet.
+type psbtOriginMatch struct {
+	walletPath wallet.BIP32Path
+	basePub    *btcec.PublicKey
+	tweak      wallet.KeyTweak
+}
+
+// evaluateSpendablePsbtOrigin checks whether rawPath resolves to a spendable
+// key in this wallet whose untweaked public key matches wantKey and returns
+// the matched origin details.
+func (b *BtcWallet) evaluateSpendablePsbtOrigin(ctx context.Context, idx int,
+	rawPath []uint32, wantKey []byte, taproot bool,
+	doubleTweak *btcec.PrivateKey,
+	singleKeyTweak wallet.KeyTweak) (psbtOriginMatch, bool, error) {
+
+	walletPath, err := b.resolveBIP32Path(rawPath)
+	if err != nil {
+		return psbtOriginMatch{}, false, nil
+	}
+
+	derivedPub, err := b.deriveSpendablePubKeyByBIP32Path(ctx, walletPath)
+	if err != nil {
+		if isNonMatchingOriginErr(err) {
+			return psbtOriginMatch{}, false, nil
+		}
+
+		return psbtOriginMatch{}, false, err
+	}
+
+	compressed := derivedPub.SerializeCompressed()
+	keyMatches := bytes.Equal(compressed, wantKey)
+	if taproot {
+		keyMatches = bytes.Equal(compressed[1:], wantKey)
+	}
+	if !keyMatches {
+		return psbtOriginMatch{}, false, nil
+	}
+
+	candTweak := singleKeyTweak
+	if doubleTweak != nil {
+		candTweak, err = buildKeyTweak(derivedPub, nil, doubleTweak)
+		if err != nil {
+			return psbtOriginMatch{}, false, fmt.Errorf(
+				"input %d invalid key tweak: %w", idx, err,
+			)
+		}
+	}
+
+	return psbtOriginMatch{
+		walletPath: walletPath,
+		basePub:    derivedPub,
+		tweak:      candTweak,
+	}, true, nil
+}
+
+// ensurePsbtChainAccounts ensures any purpose-1017 key-family accounts
+// referenced by in's derivation records exist on spendable wallets before
+// delegating to Wallet.SignPsbt.
+func (b *BtcWallet) ensurePsbtChainAccounts(ctx context.Context,
+	in *psbt.PInput, ensured map[uint32]struct{}) error {
+
+	if b.wallet.IsWatchOnly() {
+		return nil
+	}
+
+	ensurePath := func(rawPath []uint32) error {
+		walletPath, err := b.resolveBIP32Path(rawPath)
+		if err != nil || walletPath.KeyScope != b.chainKeyScope {
+			return nil
+		}
+
+		acct := walletPath.DerivationPath.Account
+		if _, ok := ensured[acct]; ok {
+			return nil
+		}
+
+		if err := b.ensureChainAccount(ctx, acct); err != nil {
+			return err
+		}
+		ensured[acct] = struct{}{}
+
+		return nil
+	}
+
+	for _, d := range in.Bip32Derivation {
+		if err := ensurePath(d.Bip32Path); err != nil {
+			return err
+		}
+	}
+	for _, d := range in.TaprootBip32Derivation {
+		if err := ensurePath(d.Bip32Path); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// extractPsbtInputTweaks parses proprietary single or double key tweaks from
+// in.Unknowns.
+func extractPsbtInputTweaks(in *psbt.PInput) ([]byte, *btcec.PrivateKey) {
+	for _, u := range in.Unknowns {
+		if bytes.Equal(u.Key, PsbtKeyTypeInputSignatureTweakSingle) {
+			return u.Value, nil
+		}
+		if bytes.Equal(u.Key, PsbtKeyTypeInputSignatureTweakDouble) {
+			doubleTweak, _ := btcec.PrivKeyFromBytes(u.Value)
+
+			return nil, doubleTweak
+		}
+	}
+
+	return nil, nil
 }
 
 // SignPsbt expects a partial transaction with all inputs and outputs fully
@@ -159,138 +313,97 @@ func (b *BtcWallet) FundPsbt(packet *psbt.Packet, minConfs int32,
 // input/output/fee value validation, PSBT finalization). Any input that is
 // incomplete will be skipped.
 func (b *BtcWallet) SignPsbt(packet *psbt.Packet) ([]uint32, error) {
-	// In signedInputs we return the indices of psbt inputs that were signed
-	// by our wallet. This way the caller can check if any inputs were signed.
-	var signedInputs []uint32
-
-	// Let's check that this is actually something we can and want to sign.
-	// We need at least one input and one output. In addition each
-	// input needs nonWitness Utxo or witness Utxo data specified.
 	err := psbt.InputsReadyToSign(packet)
 	if err != nil {
 		return nil, err
 	}
 
-	// Go through each input that doesn't have final witness data attached
-	// to it already and try to sign it. If there is nothing more to sign or
-	// there are inputs that we don't know how to sign, we won't return any
-	// error. So it's possible we're not the final signer.
-	tx := packet.UnsignedTx
-	prevOutputFetcher, err := wallet.PsbtPrevOutputFetcher(packet)
+	ctx := context.Background()
+
+	var (
+		walletTweaks map[int]wallet.KeyTweak
+		ensuredAccts = make(map[uint32]struct{})
+	)
+	for idx := range packet.Inputs {
+		in := &packet.Inputs[idx]
+		if len(in.FinalScriptSig) > 0 ||
+			len(in.FinalScriptWitness) > 0 {
+
+			continue
+		}
+		if len(in.Bip32Derivation) == 0 &&
+			len(in.TaprootBip32Derivation) == 0 {
+
+			continue
+		}
+
+		// Initialize locally spendable Lightning accounts before the
+		// wallet resolves input origins against its account store.
+		if err := b.ensurePsbtChainAccounts(ctx, in, ensuredAccts); err != nil {
+			return nil, err
+		}
+
+		singleTweak, doubleTweak := extractPsbtInputTweaks(in)
+		var tweak wallet.KeyTweak
+		if singleTweak != nil {
+			tweak, err = buildKeyTweak(nil, singleTweak, nil)
+			if err != nil {
+				return nil, fmt.Errorf(
+					"input %d invalid key tweak: %w", idx, err,
+				)
+			}
+		} else if doubleTweak != nil {
+			// A revocation tweak requires the untweaked local public
+			// key. Use the same origin checks for both script families.
+			for _, origin := range in.Bip32Derivation {
+				match, ok, err := b.evaluateSpendablePsbtOrigin(
+					ctx, idx, origin.Bip32Path, origin.PubKey,
+					false, doubleTweak, tweak,
+				)
+				if err != nil {
+					return nil, err
+				}
+				if ok {
+					tweak = match.tweak
+					break
+				}
+			}
+			if tweak == (wallet.KeyTweak{}) {
+				for _, origin := range in.TaprootBip32Derivation {
+					match, ok, err := b.evaluateSpendablePsbtOrigin(
+						ctx, idx, origin.Bip32Path, origin.XOnlyPubKey,
+						true, doubleTweak, tweak,
+					)
+					if err != nil {
+						return nil, err
+					}
+					if ok {
+						tweak = match.tweak
+						break
+					}
+				}
+			}
+		}
+
+		if tweak != (wallet.KeyTweak{}) {
+			if walletTweaks == nil {
+				walletTweaks = make(map[int]wallet.KeyTweak)
+			}
+			walletTweaks[idx] = tweak
+		}
+	}
+
+	res, err := b.wallet.SignPsbt(ctx, &wallet.SignPsbtParams{
+		Packet:      packet,
+		InputTweaks: walletTweaks,
+	})
 	if err != nil {
 		return nil, err
 	}
-	sigHashes := txscript.NewTxSigHashes(tx, prevOutputFetcher)
-	for idx := range tx.TxIn {
-		in := &packet.Inputs[idx]
 
-		// We can only sign if we have UTXO information available. Since
-		// we don't finalize, we just skip over any input that we know
-		// we can't do anything with. Since we only support signing
-		// witness inputs, we only look at the witness UTXO being set.
-		if in.WitnessUtxo == nil {
-			continue
-		}
+	signedInputs := slices.Clone(res.SignedInputs)
+	slices.Sort(signedInputs)
 
-		// Skip this input if it's got final witness data attached.
-		if len(in.FinalScriptWitness) > 0 {
-			continue
-		}
-
-		// Skip this input if there is no BIP32 derivation info
-		// available.
-		if len(in.Bip32Derivation) == 0 {
-			continue
-		}
-
-		// TODO(guggero): For multisig, we'll need to find out what key
-		// to use and there should be multiple derivation paths in the
-		// BIP32 derivation field.
-
-		// Let's try and derive the key now. This method will decide if
-		// it's a BIP49/84 key for normal on-chain funds or a key of the
-		// custom purpose 1017 key scope.
-		derivationInfo := in.Bip32Derivation[0]
-		walletPath, err := b.resolveBIP32Path(derivationInfo.Bip32Path)
-		if err != nil {
-			log.Warnf("SignPsbt: Skipping input %d, error "+
-				"resolving signing path: %v", idx, err)
-			continue
-		}
-		privKey, err := b.derivePrivKeyByBIP32Path(
-			context.Background(), walletPath,
-		)
-		if err != nil {
-			log.Warnf("SignPsbt: Skipping input %d, error "+
-				"deriving signing key: %v", idx, err)
-			continue
-		}
-
-		// We need to make sure we actually derived the key that was
-		// expected to be derived.
-		pubKeysEqual := bytes.Equal(
-			derivationInfo.PubKey,
-			privKey.PubKey().SerializeCompressed(),
-		)
-		if !pubKeysEqual {
-			log.Warnf("SignPsbt: Skipping input %d, derived "+
-				"public key %x does not match bip32 "+
-				"derivation info public key %x", idx,
-				privKey.PubKey().SerializeCompressed(),
-				derivationInfo.PubKey)
-			continue
-		}
-
-		// Do we need to tweak anything? Single or double tweaks are
-		// sent as custom/proprietary fields in the PSBT input section.
-		privKey = maybeTweakPrivKeyPsbt(in.Unknowns, privKey)
-
-		// What kind of signature is expected from us and do we have all
-		// information we need?
-		signMethod, err := validateSigningMethod(in)
-		if err != nil {
-			return nil, err
-		}
-
-		switch signMethod {
-		// For p2wkh, np2wkh and p2wsh.
-		case input.WitnessV0SignMethod:
-			err = signSegWitV0(in, tx, sigHashes, idx, privKey)
-
-		// For p2tr BIP0086 key spend only.
-		case input.TaprootKeySpendBIP0086SignMethod:
-			rootHash := make([]byte, 0)
-			err = signSegWitV1KeySpend(
-				in, tx, sigHashes, idx, privKey, rootHash,
-			)
-
-		// For p2tr with script commitment key spend path.
-		case input.TaprootKeySpendSignMethod:
-			rootHash := in.TaprootMerkleRoot
-			err = signSegWitV1KeySpend(
-				in, tx, sigHashes, idx, privKey, rootHash,
-			)
-
-		// For p2tr script spend path.
-		case input.TaprootScriptSpendSignMethod:
-			leafScript := in.TaprootLeafScript[0]
-			leaf := txscript.TapLeaf{
-				LeafVersion: leafScript.LeafVersion,
-				Script:      leafScript.Script,
-			}
-			err = signSegWitV1ScriptSpend(
-				in, tx, sigHashes, idx, privKey, leaf,
-			)
-
-		default:
-			err = fmt.Errorf("unsupported signing method for "+
-				"PSBT signing: %v", signMethod)
-		}
-		if err != nil {
-			return nil, err
-		}
-		signedInputs = append(signedInputs, uint32(idx))
-	}
 	return signedInputs, nil
 }
 
@@ -448,135 +561,6 @@ func EstimateInputWeight(in *psbt.PInput, w *input.TxWeightEstimator) error {
 	return nil
 }
 
-// SignSegWitV0 attempts to generate a signature for a SegWit version 0 input
-// and stores it in the PartialSigs (and FinalScriptSig for np2wkh addresses)
-// field.
-func signSegWitV0(in *psbt.PInput, tx *wire.MsgTx,
-	sigHashes *txscript.TxSigHashes, idx int,
-	privKey *btcec.PrivateKey) error {
-
-	pubKeyBytes := privKey.PubKey().SerializeCompressed()
-
-	// Extract the correct witness and/or legacy scripts now, depending on
-	// the type of input we sign. The txscript package has the peculiar
-	// requirement that the PkScript of a P2PKH must be given as the witness
-	// script in order for it to arrive at the correct sighash. That's why
-	// we call it subScript here instead of witness script.
-	subScript := prepareScriptsV0(in)
-
-	// We have everything we need for signing the input now.
-	sig, err := txscript.RawTxInWitnessSignature(
-		tx, sigHashes, idx, in.WitnessUtxo.Value, subScript,
-		in.SighashType, privKey,
-	)
-	if err != nil {
-		return fmt.Errorf("error signing input %d: %w", idx, err)
-	}
-	in.PartialSigs = append(in.PartialSigs, &psbt.PartialSig{
-		PubKey:    pubKeyBytes,
-		Signature: sig,
-	})
-
-	return nil
-}
-
-// signSegWitV1KeySpend attempts to generate a signature for a SegWit version 1
-// (p2tr) input and stores it in the TaprootKeySpendSig field.
-func signSegWitV1KeySpend(in *psbt.PInput, tx *wire.MsgTx,
-	sigHashes *txscript.TxSigHashes, idx int, privKey *btcec.PrivateKey,
-	tapscriptRootHash []byte) error {
-
-	rawSig, err := txscript.RawTxInTaprootSignature(
-		tx, sigHashes, idx, in.WitnessUtxo.Value,
-		in.WitnessUtxo.PkScript, tapscriptRootHash, in.SighashType,
-		privKey,
-	)
-	if err != nil {
-		return fmt.Errorf("error signing taproot input %d: %w", idx,
-			err)
-	}
-
-	in.TaprootKeySpendSig = rawSig
-
-	return nil
-}
-
-// signSegWitV1ScriptSpend attempts to generate a signature for a SegWit version
-// 1 (p2tr) input and stores it in the TaprootScriptSpendSig field.
-func signSegWitV1ScriptSpend(in *psbt.PInput, tx *wire.MsgTx,
-	sigHashes *txscript.TxSigHashes, idx int, privKey *btcec.PrivateKey,
-	leaf txscript.TapLeaf) error {
-
-	rawSig, err := txscript.RawTxInTapscriptSignature(
-		tx, sigHashes, idx, in.WitnessUtxo.Value,
-		in.WitnessUtxo.PkScript, leaf, in.SighashType, privKey,
-	)
-	if err != nil {
-		return fmt.Errorf("error signing taproot script input %d: %w",
-			idx, err)
-	}
-
-	leafHash := leaf.TapHash()
-	in.TaprootScriptSpendSig = append(
-		in.TaprootScriptSpendSig, &psbt.TaprootScriptSpendSig{
-			XOnlyPubKey: in.TaprootBip32Derivation[0].XOnlyPubKey,
-			LeafHash:    leafHash[:],
-			// We snip off the sighash flag from the end (if it was
-			// specified in the first place.)
-			Signature: rawSig[:schnorr.SignatureSize],
-			SigHash:   in.SighashType,
-		},
-	)
-
-	return nil
-}
-
-// prepareScriptsV0 returns the appropriate witness v0 and/or legacy scripts,
-// depending on the type of input that should be signed.
-func prepareScriptsV0(in *psbt.PInput) []byte {
-	switch {
-	// It's a NP2WKH input:
-	case len(in.RedeemScript) > 0:
-		return in.RedeemScript
-
-	// It's a P2WSH input:
-	case len(in.WitnessScript) > 0:
-		return in.WitnessScript
-
-	// It's a P2WKH input:
-	default:
-		return in.WitnessUtxo.PkScript
-	}
-}
-
-// maybeTweakPrivKeyPsbt examines if there are any tweak parameters given in the
-// custom/proprietary PSBT fields and may perform a mapping on the passed
-// private key in order to utilize the tweaks, if populated.
-func maybeTweakPrivKeyPsbt(unknowns []*psbt.Unknown,
-	privKey *btcec.PrivateKey) *btcec.PrivateKey {
-
-	// There can be other custom/unknown keys in a PSBT that we just ignore.
-	// Key tweaking is optional and only one tweak (single _or_ double) can
-	// ever be applied (at least for any use cases described in the BOLT
-	// spec).
-	for _, u := range unknowns {
-		if bytes.Equal(u.Key, PsbtKeyTypeInputSignatureTweakSingle) {
-			return input.TweakPrivKey(privKey, u.Value)
-		}
-
-		if bytes.Equal(u.Key, PsbtKeyTypeInputSignatureTweakDouble) {
-			doubleTweakKey, _ := btcec.PrivKeyFromBytes(
-				u.Value,
-			)
-			return input.DeriveRevocationPrivKey(
-				privKey, doubleTweakKey,
-			)
-		}
-	}
-
-	return privKey
-}
-
 // FinalizePsbt expects a partial transaction with all inputs and outputs fully
 // declared and tries to sign all inputs that belong to the specified account.
 // Lnd must be the last signer of the transaction. That means, if there are any
@@ -628,7 +612,32 @@ func (b *BtcWallet) FinalizePsbt(packet *psbt.Packet, accountName string) error 
 func (b *BtcWallet) DecorateInputs(packet *psbt.Packet,
 	failOnUnknown bool) error {
 
-	return b.wallet.DecorateInputsDeprecated(packet, failOnUnknown)
+	_, err := b.wallet.DecorateInputs(
+		context.Background(), packet, !failOnUnknown,
+	)
+
+	return err
+}
+
+// lookupFirstCustomAccountScope returns the first default key scope containing
+// the named custom account.
+func (b *BtcWallet) lookupFirstCustomAccountScope(ctx context.Context,
+	name string) (waddrmgr.KeyScope, error) {
+
+	accounts, err := b.wallet.ListAccountsByName(ctx, name)
+	if err != nil && !keychain.IsAccountNotFoundErr(err) {
+		return waddrmgr.KeyScope{}, err
+	}
+
+	for _, scope := range waddrmgr.DefaultKeyScopes {
+		for i := range accounts {
+			if accounts[i].KeyScope == scope {
+				return scope, nil
+			}
+		}
+	}
+
+	return waddrmgr.KeyScope{}, newAccountNotFoundError(name)
 }
 
 // lookupFirstCustomAccount returns the first custom account found. In theory,
@@ -698,37 +707,36 @@ func Bip32DerivationFromKeyDesc(keyDesc keychain.KeyDescriptor,
 // Bip32DerivationFromAddress returns the default and Taproot BIP-0032 key
 // derivation information from the given managed address.
 func Bip32DerivationFromAddress(
-	addr waddrmgr.ManagedAddress) (*psbt.Bip32Derivation,
+	addr *wallet.AddressInfo) (*psbt.Bip32Derivation,
 	*psbt.TaprootBip32Derivation, string, error) {
 
-	pubKeyAddr, ok := addr.(waddrmgr.ManagedPubKeyAddress)
-	if !ok {
+	if addr == nil || addr.PubKey == nil {
 		return nil, nil, "", fmt.Errorf("address is not a pubkey " +
 			"address")
 	}
 
-	scope, derivationInfo, haveInfo := pubKeyAddr.DerivationInfo()
-	if !haveInfo {
+	if addr.Derivation == nil {
 		return nil, nil, "", fmt.Errorf("address is an imported " +
 			"public key, can't derive BIP32 path")
 	}
 
+	scope := addr.Derivation.KeyScope
 	bip32Derivation := &psbt.Bip32Derivation{
-		PubKey: pubKeyAddr.PubKey().SerializeCompressed(),
+		PubKey:               addr.PubKey.SerializeCompressed(),
+		MasterKeyFingerprint: addr.Derivation.MasterKeyFingerprint,
 		Bip32Path: []uint32{
 			scope.Purpose + hdkeychain.HardenedKeyStart,
 			scope.Coin + hdkeychain.HardenedKeyStart,
-			derivationInfo.InternalAccount +
-				hdkeychain.HardenedKeyStart,
-			derivationInfo.Branch,
-			derivationInfo.Index,
+			addr.Derivation.Account + hdkeychain.HardenedKeyStart,
+			addr.Derivation.Branch,
+			addr.Derivation.Index,
 		},
 	}
 
 	derivationPath := fmt.Sprintf(
 		"m/%d'/%d'/%d'/%d/%d", scope.Purpose, scope.Coin,
-		derivationInfo.InternalAccount, derivationInfo.Branch,
-		derivationInfo.Index,
+		addr.Derivation.Account, addr.Derivation.Branch,
+		addr.Derivation.Index,
 	)
 
 	return bip32Derivation, &psbt.TaprootBip32Derivation{

@@ -39,9 +39,9 @@ const (
 // WalletController supports.
 type AddressType uint8
 
-// AccountAddressMap maps the account properties to an array of
-// address properties.
-type AccountAddressMap map[*waddrmgr.AccountProperties][]AddressProperty
+// AccountAddressMap maps the account metadata to an array of address
+// properties.
+type AccountAddressMap map[*base.AccountInfo][]AddressProperty
 
 const (
 	// UnknownAddressType represents an output with an unknown or non-standard
@@ -320,12 +320,12 @@ type WalletController interface {
 
 	// AddressInfo returns the information about an address, if it's known
 	// to this wallet.
-	AddressInfo(a address.Address) (waddrmgr.ManagedAddress, error)
+	AddressInfo(a address.Address) (*base.AddressInfo, error)
 
 	// ListAccounts retrieves all accounts belonging to the wallet by
 	// default. A name and key scope filter can be provided to filter
 	// through all of the wallet accounts and return only those matching.
-	ListAccounts(string, *waddrmgr.KeyScope) ([]*waddrmgr.AccountProperties,
+	ListAccounts(string, *waddrmgr.KeyScope) ([]*base.AccountInfo,
 		error)
 
 	// RequiredReserve returns the minimum amount of satoshis that should be
@@ -357,7 +357,7 @@ type WalletController interface {
 	// NOTE: The wallet must be unlocked, as deriving the account key
 	// requires access to the master private key.
 	CreateAccount(keyScope waddrmgr.KeyScope,
-		name string) (*waddrmgr.AccountProperties, error)
+		name string) (*base.AccountInfo, error)
 
 	// ImportAccount imports an account backed by an account extended public
 	// key. The master key fingerprint denotes the fingerprint of the root
@@ -380,7 +380,7 @@ type WalletController interface {
 	// (nested pubkeys externally, witness pubkeys internally).
 	ImportAccount(name string, accountPubKey *hdkeychain.ExtendedKey,
 		masterKeyFingerprint uint32, addrType *waddrmgr.AddressType,
-		dryRun bool) (*waddrmgr.AccountProperties, []address.Address,
+		dryRun bool) (*base.AccountInfo, []address.Address,
 		[]address.Address, error)
 
 	// ImportPublicKey imports a single derived public key into the wallet.
@@ -398,7 +398,7 @@ type WalletController interface {
 	// used for funding PSBTs. Only tracking the balance and UTXOs is
 	// currently supported.
 	ImportTaprootScript(scope waddrmgr.KeyScope,
-		tapscript *waddrmgr.Tapscript) (waddrmgr.ManagedAddress, error)
+		tapscript *waddrmgr.Tapscript) (*base.AddressInfo, error)
 
 	// SendOutputs funds, signs, and broadcasts a Bitcoin transaction paying
 	// out to the specified outputs. In the case the wallet has insufficient
@@ -557,7 +557,7 @@ type WalletController interface {
 		feeRate chainfee.SatPerKWeight, account string,
 		changeScope *waddrmgr.KeyScope,
 		strategy base.CoinSelectionStrategy,
-		allowUtxo func(wtxmgr.Credit) bool) (int32, error)
+		allowUtxo func(base.Utxo) bool) (int32, error)
 
 	// SignPsbt expects a partial transaction with all inputs and outputs
 	// fully declared and tries to sign all unsigned inputs that have all
@@ -727,8 +727,10 @@ func InternalKeyForAddr(wallet WalletController, netParams *chaincfg.Params,
 		// with the address. Callers can use the .Option() method to get
 		// an option value.
 		var managerErr waddrmgr.ManagerError
-		if errors.As(err, &managerErr) &&
-			managerErr.ErrorCode == waddrmgr.ErrAddressNotFound {
+		if errors.Is(err, base.ErrAddressNotFound) ||
+			(errors.As(err, &managerErr) &&
+				managerErr.ErrorCode ==
+					waddrmgr.ErrAddressNotFound) {
 
 			return none, nil
 		}
@@ -742,26 +744,25 @@ func InternalKeyForAddr(wallet WalletController, netParams *chaincfg.Params,
 		return none, nil
 	}
 
-	// Imported addresses do not provide private keys, so they do not
-	// implement waddrmgr.ManagedPubKeyAddress. See RPC ImportTapscript.
-	if walletAddr.Imported() {
+	// Imported addresses do not provide private keys, so they carry no
+	// wallet-derived internal key. See RPC ImportTapscript.
+	if walletAddr.Imported {
 		return none, nil
 	}
 
-	pubKeyAddr, ok := walletAddr.(waddrmgr.ManagedPubKeyAddress)
-	if !ok {
-		return none, fmt.Errorf("expected pubkey addr, got %T",
+	if walletAddr.PubKey == nil || walletAddr.Derivation == nil {
+		return none, fmt.Errorf("expected pubkey addr, got %+v",
 			walletAddr)
 	}
 
-	_, derivationPath, _ := pubKeyAddr.DerivationInfo()
-
 	return fn.Some[keychain.KeyDescriptor](keychain.KeyDescriptor{
 		KeyLocator: keychain.KeyLocator{
-			Family: keychain.KeyFamily(derivationPath.Account),
-			Index:  derivationPath.Index,
+			Family: keychain.KeyFamily(
+				walletAddr.Derivation.Account,
+			),
+			Index: walletAddr.Derivation.Index,
 		},
-		PubKey: pubKeyAddr.PubKey(),
+		PubKey: walletAddr.PubKey,
 	}), nil
 }
 

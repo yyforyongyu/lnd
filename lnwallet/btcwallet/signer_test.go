@@ -3,7 +3,6 @@ package btcwallet
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -235,8 +234,11 @@ func TestScriptImport(t *testing.T) {
 	require.Equal(t, firstAddressTaproot, firstDerivedAddr.String())
 
 	scope := waddrmgr.KeyScopeBIP0086
-	_, err = w.InternalWallet().AddrManager().FetchScopedKeyManager(scope)
+	acct, err := w.InternalWallet().GetAccount(
+		t.Context(), scope, lnwallet.DefaultAccountName,
+	)
 	require.NoError(t, err)
+	require.NotNil(t, acct)
 
 	// Let's create a taproot script output now. This is a hash lock with a
 	// simple preimage of "foobar".
@@ -270,10 +272,17 @@ func TestScriptImport(t *testing.T) {
 	addr1, err := w.ImportTaprootScript(scope, tapscript1)
 	require.NoError(t, err)
 
-	require.Equal(t, testTapscriptAddr, addr1.Address().String())
-	pkScript, err := txscript.PayToAddrScript(addr1.Address())
+	require.Equal(t, testTapscriptAddr, addr1.Addr.String())
+	pkScript, err := txscript.PayToAddrScript(addr1.Addr)
 	require.NoError(t, err)
 	require.Equal(t, testTapscriptPkScript, pkScript)
+
+	// Wait for initial block catch-up to reach the regtest tip so the
+	// wallet's live mempool watches are active before broadcasting.
+	require.Eventually(t, func() bool {
+		synced, _, syncErr := w.IsSynced()
+		return syncErr == nil && synced
+	}, time.Minute, 50*time.Millisecond)
 
 	// Send some coins to the taproot address now and wait until they are
 	// seen as unconfirmed.
@@ -292,19 +301,15 @@ func TestScriptImport(t *testing.T) {
 	}, time.Minute, 50*time.Millisecond)
 	require.Equal(t, testTapscriptPkScript, utxos[0].PkScript)
 
-	// Now, as a last test, make sure that when we try adding an address
-	// with partial script reveal, we get an error that the address already
-	// exists.
+	// Re-importing the same Taproot output script with a partial reveal
+	// retains the canonical stored address metadata idempotently on SQL.
 	inclusionProof := leaf2.TapHash()
 	tapscript2 := input.TapscriptPartialReveal(
 		testPubKey, leaf1, inclusionProof[:],
 	)
-	_, err = w.ImportTaprootScript(scope, tapscript2)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), fmt.Sprintf(
-		"address for script hash/key %x already exists",
-		schnorr.SerializePubKey(testTaprootKey),
-	))
+	addr2, err := w.ImportTaprootScript(scope, tapscript2)
+	require.NoError(t, err)
+	require.Equal(t, testTapscriptAddr, addr2.Addr.String())
 }
 
 func newTestWallet(t *testing.T, netParams *chaincfg.Params,

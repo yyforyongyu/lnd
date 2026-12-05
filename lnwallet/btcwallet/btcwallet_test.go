@@ -1,20 +1,24 @@
 package btcwallet
 
 import (
+	"bytes"
 	"context"
 	"math"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
-	"github.com/btcsuite/btcd/rpcclient"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wtxmgr"
+	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/lnmock"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/stretchr/testify/mock"
@@ -25,25 +29,6 @@ import (
 type lockedOutpointWallet struct {
 	ManagedWallet
 	leaseCalled bool
-}
-
-// syncStateWallet is a minimal wallet backend for testing IsSynced.
-type syncStateWallet struct {
-	ManagedWallet
-
-	chainSynced bool
-	syncState   waddrmgr.BlockStamp
-}
-
-// ChainSynced reports whether the chain backend has completed its initial
-// synchronization.
-func (w *syncStateWallet) ChainSynced() bool {
-	return w.chainSynced
-}
-
-// SyncedTo returns the wallet's current processed block stamp.
-func (w *syncStateWallet) SyncedTo() waddrmgr.BlockStamp {
-	return w.syncState
 }
 
 // LockedOutpoint reports that the test output is already locked in memory.
@@ -57,6 +42,48 @@ func (w *lockedOutpointWallet) LeaseOutputDeprecated(wtxmgr.LockID, wire.OutPoin
 
 	w.leaseCalled = true
 	return time.Time{}, nil
+}
+
+// newGenesisMockChain builds a mock.Mock-backed chain.Interface anchored at
+// params's genesis block for fast wallet unit tests and benchmarks.
+func newGenesisMockChain(t testing.TB,
+	params *chaincfg.Params) *lnmock.MockChain {
+
+	t.Helper()
+
+	genesisHash := params.GenesisHash
+	genesisHeader := &params.GenesisBlock.Header
+
+	chainSrc := &lnmock.MockChain{}
+	eventSub := lnmock.NewIdleEventSubscription(chainSrc)
+	notifChan := make(chan any)
+	t.Cleanup(func() {
+		close(notifChan)
+		eventSub.AssertExpectations(t)
+		chainSrc.AssertExpectations(t)
+	})
+
+	chainSrc.On("Start").Return(nil).Once()
+	chainSrc.On("Stop").Return().Maybe()
+	chainSrc.On("WaitForShutdown").Return().Maybe()
+	chainSrc.On("BackEnd").Return("mock").Maybe()
+	chainSrc.On("Notifications").Return((<-chan any)(notifChan)).Maybe()
+	chainSrc.On("SubscribeChainEvents",
+		mock.Anything,
+	).Return(eventSub).Maybe()
+	chainSrc.On("WatchAddrsFromTip",
+		mock.Anything, mock.Anything,
+	).Return(nil).Maybe()
+	chainSrc.On("NotifySpent", mock.Anything).Return(nil).Maybe()
+	chainSrc.On("NotifyBlocks").Return(nil).Maybe()
+	chainSrc.On("IsCurrent").Return(true).Maybe()
+	chainSrc.On("GetBestBlock").Return(genesisHash, int32(0), nil).Maybe()
+	chainSrc.On("GetBlockHash", int64(0)).Return(genesisHash, nil).Maybe()
+	chainSrc.On("GetBlockHeader",
+		genesisHash,
+	).Return(genesisHeader, nil).Maybe()
+
+	return chainSrc
 }
 
 // derivePrivKeyByBIP32PathForTest resolves path via BtcWallet.resolveBIP32Path
@@ -80,6 +107,34 @@ func derivePrivKeyByBIP32PathForTest(w *BtcWallet,
 	return privKey, nil
 }
 
+// newSQLiteUnitTestWallet creates and starts an unlocked unit-test BtcWallet
+// in t.TempDir() using MockChain for fast unit tests.
+func newSQLiteUnitTestWallet(t *testing.T) *BtcWallet {
+	t.Helper()
+
+	params := &chaincfg.RegressionNetParams
+	chainSrc := newGenesisMockChain(t, params)
+	loaderOpt := LoaderWithLocalWalletDB(t.TempDir(), false, time.Minute)
+	cfg := Config{
+		PrivatePass:   []byte("unit-test-pass"),
+		HdSeed:        seedBytes,
+		NetParams:     params,
+		CoinType:      params.HDCoinType,
+		ChainSource:   chainSrc,
+		LoaderOptions: []LoaderOption{loaderOpt},
+	}
+
+	w, err := New(cfg, blockcache.NewBlockCache(1024))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, w.Stop())
+	})
+
+	require.NoError(t, w.Start())
+
+	return w
+}
+
 // TestLeaseOutputRejectsInMemoryLock verifies that the legacy lease path
 // preserves the in-memory double-lock guard.
 func TestLeaseOutputRejectsInMemoryLock(t *testing.T) {
@@ -95,48 +150,275 @@ func TestLeaseOutputRejectsInMemoryLock(t *testing.T) {
 	require.False(t, backend.leaseCalled)
 }
 
-// TestIsSyncedBlockStamp ensures that IsSynced compares the complete wallet
-// block stamp with the chain source, not only its height.
-func TestIsSyncedBlockStamp(t *testing.T) {
+// TestIsSyncedWalletNotSyncedSuccess verifies that checkWalletSynced reports
+// unsynced wallets as false and returns the chain tip header timestamp for
+// catch-up progress reporting.
+func TestIsSyncedWalletNotSyncedSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Configure a lagging wallet snapshot and mock the chain tip
+	// lookup needed during catch-up.
+	bestHash := chainhash.Hash{1}
+	otherHash := chainhash.Hash{2}
+	now := time.Unix(1_700_000_000, 0)
+	tipTime := now.Add(time.Hour)
+
+	chainBackend := &lnmock.MockChain{}
+	chainBackend.On("GetBestBlock").Return(
+		&bestHash, int32(10), nil,
+	).Once()
+	chainBackend.On("GetBlockHeader", &bestHash).Return(
+		&wire.BlockHeader{Timestamp: tipTime}, nil,
+	).Once()
+
+	info := &wallet.Info{
+		Synced: false,
+		SyncedTo: waddrmgr.BlockStamp{
+			Hash:      otherHash,
+			Height:    9,
+			Timestamp: now,
+		},
+	}
+
+	// Act: Evaluate sync status while Controller.Info reports unsynced.
+	synced, bestTs, err := checkWalletSynced(info, chainBackend)
+
+	// Assert: Verify false is returned with the chain tip timestamp.
+	require.NoError(t, err)
+	require.False(t, synced)
+	require.Equal(t, tipTime.Unix(), bestTs)
+	chainBackend.AssertExpectations(t)
+}
+
+// TestIsSyncedHeaderFreshnessSuccess ensures that checkWalletSynced checks the
+// 2-hour freshness window directly against SyncedTo.Hash without issuing a
+// duplicate GetBestBlock call when Controller.Info already reports Synced.
+func TestIsSyncedHeaderFreshnessSuccess(t *testing.T) {
 	t.Parallel()
 
 	bestHash := chainhash.Hash{1}
-	otherHash := chainhash.Hash{2}
+	now := time.Now()
 
 	testCases := []struct {
 		name      string
-		syncState waddrmgr.BlockStamp
+		hdrTime   time.Time
 		expSynced bool
 	}{
 		{
-			name: "wallet behind",
-			syncState: waddrmgr.BlockStamp{
-				Hash:   otherHash,
-				Height: 9,
-			},
-		},
-		{
-			name: "wallet ahead",
-			syncState: waddrmgr.BlockStamp{
-				Hash:   otherHash,
-				Height: 11,
-			},
-		},
-		{
-			name: "competing tip",
-			syncState: waddrmgr.BlockStamp{
-				Hash:   otherHash,
-				Height: 10,
-			},
-		},
-		{
-			name: "matching tip",
-			syncState: waddrmgr.BlockStamp{
-				Hash:      bestHash,
-				Height:    10,
-				Timestamp: time.Now(),
-			},
+			name:      "fresh header reports synced",
+			hdrTime:   now,
 			expSynced: true,
+		},
+		{
+			name:      "stale header reports unsynced",
+			hdrTime:   now.Add(-3 * time.Hour),
+			expSynced: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Mock only GetBlockHeader on the synced tip
+			// hash to assert no duplicate GetBestBlock is called.
+			chainBackend := &lnmock.MockChain{}
+			chainBackend.On("GetBlockHeader", &bestHash).Return(
+				&wire.BlockHeader{Timestamp: tc.hdrTime}, nil,
+			).Once()
+
+			info := &wallet.Info{
+				Synced: true,
+				SyncedTo: waddrmgr.BlockStamp{
+					Hash:      bestHash,
+					Height:    10,
+					Timestamp: tc.hdrTime,
+				},
+			}
+
+			// Act: Evaluate sync status for the synced snapshot.
+			synced, bestTs, err := checkWalletSynced(
+				info, chainBackend,
+			)
+
+			// Assert: Verify freshness verdict and timestamp match
+			// expectations.
+			require.NoError(t, err)
+			require.Equal(t, tc.expSynced, synced)
+			require.Equal(t, tc.hdrTime.Unix(), bestTs)
+			chainBackend.AssertExpectations(t)
+		})
+	}
+}
+
+// TestWalletTxDetailToLnwalletSuccess verifies that walletTxDetailToLnwallet
+// preserves owned and foreign previous outpoint flags, output details, and
+// optional confirmation block metadata.
+func TestWalletTxDetailToLnwalletSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Pre-configure an unconfirmed mixed-ownership tx fixture
+	// (whose fee is left zero by btcwallet when any input is foreign) and
+	// a confirmed tx fixture whose block timestamp overrides receipt time.
+	ourAddr, err := address.NewAddressWitnessPubKeyHash(
+		make([]byte, 20), &chaincfg.RegressionNetParams,
+	)
+	require.NoError(t, err)
+	ourPkScript, err := txscript.PayToAddrScript(ourAddr)
+	require.NoError(t, err)
+	const ourOutType = txscript.WitnessV0PubKeyHashTy
+	ourAddrs := []address.Address{ourAddr}
+
+	in1Op := wire.OutPoint{Hash: chainhash.Hash{0x01}, Index: 0}
+	in2Op := wire.OutPoint{Hash: chainhash.Hash{0x02}, Index: 1}
+	mixedTx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{
+			{PreviousOutPoint: in1Op},
+			{PreviousOutPoint: in2Op},
+		},
+		TxOut: []*wire.TxOut{{
+			Value:    42_000,
+			PkScript: ourPkScript,
+		}},
+	}
+	var rawMixed bytes.Buffer
+	require.NoError(t, mixedTx.Serialize(&rawMixed))
+	mixedRawTx := rawMixed.Bytes()
+	mixedHash := mixedTx.TxHash()
+
+	in3Op := wire.OutPoint{Hash: chainhash.Hash{0x03}, Index: 0}
+	confirmedTx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{
+			{PreviousOutPoint: in3Op},
+		},
+		TxOut: []*wire.TxOut{{
+			Value:    10_000,
+			PkScript: ourPkScript,
+		}},
+	}
+	var rawConfirmed bytes.Buffer
+	require.NoError(t, confirmedTx.Serialize(&rawConfirmed))
+	confirmedRawTx := rawConfirmed.Bytes()
+	confirmedHash := confirmedTx.TxHash()
+
+	blockHash := chainhash.Hash{0xbb}
+	receivedAt := time.Unix(1_700_000_000, 0)
+
+	testCases := []struct {
+		name      string
+		detail    *wallet.TxDetail
+		expResult *lnwallet.TransactionDetail
+	}{
+		{
+			name: "unconfirmed mixed owned and foreign prevouts",
+			detail: &wallet.TxDetail{
+				Hash:         mixedHash,
+				Value:        42_000,
+				Fee:          0,
+				ReceivedTime: receivedAt,
+				RawTx:        mixedRawTx,
+				Label:        "mixed-inputs",
+				PrevOuts: []wallet.PrevOut{
+					{
+						OutPoint: in1Op,
+						IsOurs:   true,
+					},
+					{
+						OutPoint: in2Op,
+						IsOurs:   false,
+					},
+				},
+				Outputs: []wallet.Output{
+					{
+						Type:      ourOutType,
+						Addresses: ourAddrs,
+						Index:     0,
+						Amount:    42_000,
+						PkScript:  ourPkScript,
+						IsOurs:    true,
+					},
+				},
+			},
+			expResult: &lnwallet.TransactionDetail{
+				Hash:      mixedHash,
+				Value:     42_000,
+				TotalFees: 0,
+				Timestamp: receivedAt.Unix(),
+				RawTx:     mixedRawTx,
+				Label:     "mixed-inputs",
+				PreviousOutpoints: []lnwallet.PreviousOutPoint{
+					{
+						OutPoint:    in1Op.String(),
+						IsOurOutput: true,
+					},
+					{
+						OutPoint:    in2Op.String(),
+						IsOurOutput: false,
+					},
+				},
+				OutputDetails: []lnwallet.OutputDetail{
+					{
+						OutputType:   ourOutType,
+						Addresses:    ourAddrs,
+						OutputIndex:  0,
+						Value:        42_000,
+						PkScript:     ourPkScript,
+						IsOurAddress: true,
+					},
+				},
+			},
+		},
+		{
+			name: "confirmed block overrides timestamp",
+			detail: &wallet.TxDetail{
+				Hash:          confirmedHash,
+				Value:         10_000,
+				Confirmations: 3,
+				ReceivedTime:  receivedAt,
+				RawTx:         confirmedRawTx,
+				PrevOuts: []wallet.PrevOut{{
+					OutPoint: in3Op,
+					IsOurs:   false,
+				}},
+				Outputs: []wallet.Output{{
+					Type:      ourOutType,
+					Addresses: ourAddrs,
+					Index:     0,
+					Amount:    10_000,
+					PkScript:  ourPkScript,
+					IsOurs:    true,
+				}},
+				Block: &wallet.BlockDetails{
+					Hash:      blockHash,
+					Height:    120,
+					Timestamp: 1_700_000_600,
+				},
+			},
+			expResult: &lnwallet.TransactionDetail{
+				Hash:             confirmedHash,
+				Value:            10_000,
+				NumConfirmations: 3,
+				BlockHash:        &blockHash,
+				BlockHeight:      120,
+				Timestamp:        1_700_000_600,
+				RawTx:            confirmedRawTx,
+				PreviousOutpoints: []lnwallet.PreviousOutPoint{
+					{
+						OutPoint:    in3Op.String(),
+						IsOurOutput: false,
+					},
+				},
+				OutputDetails: []lnwallet.OutputDetail{{
+					OutputType:   ourOutType,
+					Addresses:    ourAddrs,
+					OutputIndex:  0,
+					Value:        10_000,
+					PkScript:     ourPkScript,
+					IsOurAddress: true,
+				}},
+			},
 		},
 	}
 
@@ -144,160 +426,14 @@ func TestIsSyncedBlockStamp(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			chainBackend := &lnmock.MockChain{}
-			chainBackend.On("GetBestBlock").Return(
-				&bestHash, int32(10), nil,
-			).Once()
-			if testCase.expSynced {
-				header := &wire.BlockHeader{
-					Timestamp: time.Now(),
-				}
-				chainBackend.On(
-					"GetBlockHeader", &bestHash,
-				).Return(
-					header, nil,
-				).Once()
-			}
+			// Act: Convert the managed wallet detail into an
+			// lnwallet.TransactionDetail.
+			got := walletTxDetailToLnwallet(testCase.detail)
 
-			walletBackend := &syncStateWallet{
-				chainSynced: true,
-				syncState:   testCase.syncState,
-			}
-			wallet := &BtcWallet{
-				wallet: walletBackend,
-				cfg: &Config{
-					ChainSource: chainBackend,
-				},
-			}
-
-			synced, _, err := wallet.IsSynced()
-			require.NoError(t, err)
-			require.Equal(t, testCase.expSynced, synced)
-			chainBackend.AssertExpectations(t)
-		})
-	}
-}
-
-type previousOutpointsTest struct {
-	name     string
-	tx       *wire.MsgTx
-	myInputs []wallet.TransactionSummaryInput
-	expRes   []lnwallet.PreviousOutPoint
-}
-
-var previousOutpointsTests = []previousOutpointsTest{{
-	name: "both outpoints are wallet controlled",
-	tx: &wire.MsgTx{
-		TxIn: []*wire.TxIn{{
-			PreviousOutPoint: wire.OutPoint{Index: 0},
-		}, {
-			PreviousOutPoint: wire.OutPoint{Index: 1},
-		}},
-	},
-	myInputs: []wallet.TransactionSummaryInput{{
-		Index: 0,
-	}, {
-		Index: 1,
-	}},
-	expRes: []lnwallet.PreviousOutPoint{{
-		OutPoint:    wire.OutPoint{Index: 0}.String(),
-		IsOurOutput: true,
-	}, {
-		OutPoint:    wire.OutPoint{Index: 1}.String(),
-		IsOurOutput: true,
-	}},
-}, {
-	name: "only one outpoint is wallet controlled",
-	tx: &wire.MsgTx{
-		TxIn: []*wire.TxIn{{
-			PreviousOutPoint: wire.OutPoint{Index: 0},
-		}, {
-			PreviousOutPoint: wire.OutPoint{Index: 1},
-		}},
-	},
-	myInputs: []wallet.TransactionSummaryInput{{
-		Index: 0,
-	}, {
-		Index: 2,
-	}},
-	expRes: []lnwallet.PreviousOutPoint{{
-		OutPoint:    wire.OutPoint{Index: 0}.String(),
-		IsOurOutput: true,
-	}, {
-		OutPoint:    wire.OutPoint{Index: 1}.String(),
-		IsOurOutput: false,
-	}},
-}, {
-	name: "no outpoint is wallet controlled",
-	tx: &wire.MsgTx{
-		TxIn: []*wire.TxIn{{
-			PreviousOutPoint: wire.OutPoint{Index: 0},
-		}, {
-			PreviousOutPoint: wire.OutPoint{Index: 1},
-		}},
-	},
-	myInputs: []wallet.TransactionSummaryInput{{
-		Index: 2,
-	}, {
-		Index: 3,
-	}},
-	expRes: []lnwallet.PreviousOutPoint{{
-		OutPoint:    wire.OutPoint{Index: 0}.String(),
-		IsOurOutput: false,
-	}, {
-		OutPoint:    wire.OutPoint{Index: 1}.String(),
-		IsOurOutput: false,
-	}},
-}, {
-	name: "tx is empty",
-	tx: &wire.MsgTx{
-		TxIn: []*wire.TxIn{},
-	},
-	myInputs: []wallet.TransactionSummaryInput{{
-		Index: 2,
-	}, {
-		Index: 3,
-	}},
-	expRes: []lnwallet.PreviousOutPoint{},
-}, {
-	name: "wallet controlled input set is empty",
-	tx: &wire.MsgTx{
-		TxIn: []*wire.TxIn{{
-			PreviousOutPoint: wire.OutPoint{Index: 0},
-		}, {
-			PreviousOutPoint: wire.OutPoint{Index: 1},
-		}},
-	},
-	myInputs: []wallet.TransactionSummaryInput{},
-	expRes: []lnwallet.PreviousOutPoint{{
-		OutPoint:    wire.OutPoint{Index: 0}.String(),
-		IsOurOutput: false,
-	}, {
-		OutPoint:    wire.OutPoint{Index: 1}.String(),
-		IsOurOutput: false,
-	}},
-}}
-
-// TestPreviousOutpoints tests if we are able to get the previous
-// outpoints correctly.
-func TestPreviousOutpoints(t *testing.T) {
-	for _, test := range previousOutpointsTests {
-		t.Run(test.name, func(t *testing.T) {
-			respOutpoints := getPreviousOutpoints(
-				test.tx, test.myInputs,
-			)
-
-			for idx, respOutpoint := range respOutpoints {
-				expRes := test.expRes[idx]
-				require.Equal(
-					t, expRes.OutPoint,
-					respOutpoint.OutPoint,
-				)
-				require.Equal(
-					t, expRes.IsOurOutput,
-					respOutpoint.IsOurOutput,
-				)
-			}
+			// Assert: Verify per-input ownership flags, output
+			// details, and confirmed block timestamp override match
+			// expected values.
+			require.Equal(t, testCase.expResult, got)
 		})
 	}
 }
@@ -375,90 +511,178 @@ func TestTransactionDetailsPage(t *testing.T) {
 	}
 }
 
-// TestCheckMempoolAcceptance asserts the CheckMempoolAcceptance behaves as
-// expected.
+// mockTxPublisher mocks base.TxPublisher for adapter forwarding tests.
+type mockTxPublisher struct {
+	ManagedWallet
+	mock.Mock
+}
+
+// CheckMempoolAcceptance records a mempool acceptance preflight call.
+func (m *mockTxPublisher) CheckMempoolAcceptance(ctx context.Context,
+	tx *wire.MsgTx) error {
+
+	args := m.Called(ctx, tx)
+
+	return args.Error(0)
+}
+
+// Broadcast records a tx broadcast call.
+func (m *mockTxPublisher) Broadcast(ctx context.Context, tx *wire.MsgTx,
+	label string) error {
+
+	args := m.Called(ctx, tx, label)
+
+	return args.Error(0)
+}
+
+// TestCheckMempoolAcceptance verifies that CheckMempoolAcceptance forwards the
+// tx to the wallet's TxPublisher and propagates acceptance and rejection
+// outcomes.
 func TestCheckMempoolAcceptance(t *testing.T) {
 	t.Parallel()
 
-	rt := require.New(t)
-
-	// Create a mock chain.Interface.
-	mockChain := &lnmock.MockChain{}
-	defer mockChain.AssertExpectations(t)
-
-	// Create a test tx and a test max feerate.
-	tx := wire.NewMsgTx(2)
-	maxFeeRate := float64(0)
-
-	// Create a test wallet.
-	wallet := &BtcWallet{
-		chain: mockChain,
+	testCases := []struct {
+		name    string
+		mockErr error
+		expErr  error
+	}{
+		{
+			name:    "accepted",
+			mockErr: nil,
+			expErr:  nil,
+		},
+		{
+			name:    "rejected",
+			mockErr: chain.ErrInsufficientFee,
+			expErr:  chain.ErrInsufficientFee,
+		},
 	}
 
-	// Assert that when the chain backend doesn't support
-	// `TestMempoolAccept`, an error is returned.
-	//
-	// Mock the chain backend to not support `TestMempoolAccept`.
-	mockChain.On("TestMempoolAccept", []*wire.MsgTx{tx}, maxFeeRate).Return(
-		nil, rpcclient.ErrBackendVersion).Once()
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	err := wallet.CheckMempoolAcceptance(tx)
-	rt.ErrorIs(err, rpcclient.ErrBackendVersion)
+			// Arrange: Build a BtcWallet with a wallet mock
+			// configured to return tc.mockErr once for the tx.
+			publisher := &mockTxPublisher{}
+			w := &BtcWallet{
+				wallet: publisher,
+			}
+			tx := wire.NewMsgTx(2)
+			publisher.On("CheckMempoolAcceptance",
+				mock.Anything, tx,
+			).Return(tc.mockErr).Once()
 
-	// Assert that when the chain backend doesn't implement
-	// `TestMempoolAccept`, an error is returned.
-	//
-	// Mock the chain backend to not support `TestMempoolAccept`.
-	mockChain.On("TestMempoolAccept", []*wire.MsgTx{tx}, maxFeeRate).Return(
-		nil, chain.ErrUnimplemented).Once()
+			// Act: Forward the mempool acceptance check.
+			err := w.CheckMempoolAcceptance(tx)
 
-	// Now call the method under test.
-	err = wallet.CheckMempoolAcceptance(tx)
-	rt.ErrorIs(err, chain.ErrUnimplemented)
-
-	// Assert that when the returned results are not as expected, an error
-	// is returned.
-	//
-	// Mock the chain backend to return more than one result.
-	results := []*btcjson.TestMempoolAcceptResult{
-		{Txid: "txid1", Allowed: true},
-		{Txid: "txid2", Allowed: false},
+			// Assert: Verify the returned verdict matches tc.expErr
+			// and the publisher mock expectation was satisfied.
+			require.ErrorIs(t, err, tc.expErr)
+			publisher.AssertExpectations(t)
+		})
 	}
-	mockChain.On("TestMempoolAccept", []*wire.MsgTx{tx}, maxFeeRate).Return(
-		results, nil).Once()
+}
 
-	// Now call the method under test.
-	err = wallet.CheckMempoolAcceptance(tx)
-	rt.ErrorContains(err, "expected 1 result from TestMempoolAccept")
+// TestFetchTxSuccess verifies that BtcWallet.FetchTx maps missing wallet txns
+// to (nil, nil) per the WalletController.FetchTx contract and returns the
+// matching tx when present.
+func TestFetchTxSuccess(t *testing.T) {
+	t.Parallel()
 
-	// Assert that when the tx is rejected, the reason is converted to an
-	// RPC error and returned.
-	//
-	// Mock the chain backend to return one result.
-	results = []*btcjson.TestMempoolAcceptResult{{
-		Txid:         tx.TxHash().String(),
-		Allowed:      false,
-		RejectReason: "insufficient fee",
+	// Arrange: Start a wallet and publish one valid tx paying an owned
+	// P2WPKH address so FetchTx can query both missing and stored txids.
+	w := newSQLiteUnitTestWallet(t)
+	mockChain, ok := w.chain.(*lnmock.MockChain)
+	require.True(t, ok)
+	mockChain.On("NotifyReceived", mock.Anything).Return(nil).Maybe()
+
+	addr, err := w.NewAddress(
+		lnwallet.WitnessPubKey, false, lnwallet.DefaultAccountName,
+	)
+	require.NoError(t, err)
+
+	pkScript, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+
+	existingTx := wire.NewMsgTx(2)
+	existingTx.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: wire.OutPoint{
+			Hash:  chainhash.Hash{0x11},
+			Index: 0,
+		},
+	})
+	existingTx.AddTxOut(wire.NewTxOut(10_000, pkScript))
+	txHash := existingTx.TxHash()
+
+	acceptResults := []*btcjson.TestMempoolAcceptResult{{
+		Txid:    txHash.String(),
+		Allowed: true,
 	}}
-	mockChain.On("TestMempoolAccept", []*wire.MsgTx{tx}, maxFeeRate).Return(
-		results, nil).Once()
-	mockChain.On("MapRPCErr", mock.Anything).Return(
-		chain.ErrInsufficientFee).Once()
+	mockChain.On("TestMempoolAccept",
+		[]*wire.MsgTx{existingTx}, float64(0),
+	).Return(acceptResults, nil).Once()
+	mockChain.On("SendRawTransaction",
+		existingTx, false,
+	).Return(&txHash, nil).Once()
 
-	// Now call the method under test.
-	err = wallet.CheckMempoolAcceptance(tx)
-	rt.ErrorIs(err, chain.ErrInsufficientFee)
+	require.NoError(t, w.PublishTransaction(existingTx, ""))
 
-	// Assert that when the tx is accepted, no error is returned.
-	//
-	// Mock the chain backend to return one result.
-	results = []*btcjson.TestMempoolAcceptResult{
-		{Txid: tx.TxHash().String(), Allowed: true},
+	var rawTx bytes.Buffer
+	require.NoError(t, existingTx.Serialize(&rawTx))
+
+	canonicalTx := wire.NewMsgTx(2)
+	err = canonicalTx.Deserialize(bytes.NewReader(rawTx.Bytes()))
+	require.NoError(t, err)
+
+	testCases := []struct {
+		name   string
+		txHash chainhash.Hash
+		expTx  *wire.MsgTx
+	}{
+		{
+			name:   "missing tx returns nil",
+			txHash: chainhash.Hash{0xaa},
+			expTx:  nil,
+		},
+		{
+			name:   "found tx returns stored tx",
+			txHash: txHash,
+			expTx:  canonicalTx,
+		},
 	}
-	mockChain.On("TestMempoolAccept", []*wire.MsgTx{tx}, maxFeeRate).Return(
-		results, nil).Once()
 
-	// Now call the method under test.
-	err = wallet.CheckMempoolAcceptance(tx)
-	rt.NoError(err)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Call FetchTx with the case's txid to verify missing
+			// vs stored tx lookup behavior.
+			gotTx, err := w.FetchTx(tc.txHash)
+
+			// Confirm FetchTx returns no error and matches the
+			// expected nil or stored tx.
+			require.NoError(t, err)
+			require.Equal(t, tc.expTx, gotTx)
+		})
+	}
+}
+
+// TestFetchTxError verifies that BtcWallet.FetchTx propagates unexpected
+// backend lookup errors unchanged.
+func TestFetchTxError(t *testing.T) {
+	t.Parallel()
+
+	// Create a wallet and close its underlying database so FetchTx hits a
+	// storage failure rather than a missing-tx result.
+	w := newSQLiteUnitTestWallet(t)
+	require.NoError(t, w.db.Close())
+
+	// Query FetchTx against the closed wallet database to trigger the
+	// backend error path.
+	gotTx, err := w.FetchTx(chainhash.Hash{0xbb})
+
+	// Verify FetchTx returns a nil tx alongside a non-nil backend error.
+	require.Nil(t, gotTx)
+	require.Error(t, err)
 }
