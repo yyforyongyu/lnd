@@ -22,6 +22,24 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet"
 )
 
+// isOwnedDefaultScopeOutput reports whether out belongs to the wallet outside
+// non-default internal key scopes (such as purpose 1017 on KVDB).
+func (b *BtcWallet) isOwnedDefaultScopeOutput(ctx context.Context,
+	out *base.Output) bool {
+
+	if out == nil || !out.IsOurs {
+		return false
+	}
+
+	if len(out.Addresses) > 0 &&
+		b.isInternalScopeKVDBAddr(ctx, out.Addresses[0]) {
+
+		return false
+	}
+
+	return true
+}
+
 // FetchOutpointInfo queries for the WalletController's knowledge of the passed
 // outpoint. If the base wallet determines this output is under its control,
 // then the original txout should be returned. Otherwise, a non-nil error value
@@ -52,7 +70,7 @@ func (b *BtcWallet) FetchOutpointInfo(prevOut *wire.OutPoint) (*lnwallet.Utxo,
 			break
 		}
 	}
-	if matched == nil || !matched.IsOurs {
+	if !b.isOwnedDefaultScopeOutput(ctx, matched) {
 		return nil, base.ErrNotMine
 	}
 
@@ -90,11 +108,25 @@ func (b *BtcWallet) FetchDerivationInfo(
 
 	ctx := context.Background()
 	deriv, err := b.wallet.GetDerivationInfo(ctx, addrs[0])
-	if err != nil {
+	if err == nil {
+		return deriv, nil
+	}
+	if !errors.Is(err, base.ErrDerivationPathNotFound) {
 		return nil, err
 	}
 
-	return deriv, nil
+	// A named child may lack the account index in wallet storage.
+	info, infoErr := b.AddressInfo(addrs[0])
+	if infoErr != nil {
+		return nil, infoErr
+	}
+
+	bip32Deriv, _, _, derivErr := Bip32DerivationFromAddress(info)
+	if derivErr != nil {
+		return nil, err
+	}
+
+	return bip32Deriv, nil
 }
 
 // ScriptForOutput returns the address, witness program and redeem script for a
@@ -109,6 +141,10 @@ func (b *BtcWallet) ScriptForOutput(output *wire.TxOut) (
 
 	ctx := context.Background()
 	info, err := b.wallet.ScriptForOutput(ctx, *output)
+	if err != nil {
+		return nil, err
+	}
+	err = b.enrichAddressDerivation(ctx, &info.AddressInfo, nil)
 	if err != nil {
 		return nil, err
 	}

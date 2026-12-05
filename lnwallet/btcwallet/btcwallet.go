@@ -9,7 +9,10 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
@@ -27,6 +30,7 @@ import (
 	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wallet/txauthor"
 	"github.com/btcsuite/btcwallet/wallet/txrules"
+	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -38,6 +42,10 @@ import (
 
 const (
 	defaultAccount = uint32(waddrmgr.DefaultAccountNum)
+
+	// maxLightningKeyFamilyAccount is the highest purpose-1017 account
+	// index eagerly initialized for Lightning key families.
+	maxLightningKeyFamilyAccount = uint32(255)
 
 	// dryRunImportAccountNumAddrs represents the number of addresses we'll
 	// derive for an imported account's external and internal branch when a
@@ -120,6 +128,10 @@ type BtcWallet struct {
 	accountMtx sync.Mutex
 
 	blockCache *blockcache.BlockCache
+
+	// lightningAcctsInit caches whether purpose-1017 accounts 0..255 have
+	// already been initialized on this spendable wallet.
+	lightningAcctsInit atomic.Bool
 
 	*input.MusigSessionManager
 }
@@ -225,12 +237,29 @@ func New(cfg Config, blockCache *blockcache.BlockCache) (*BtcWallet, error) {
 		w = opened
 	}
 
-	// Enforce watch-only custody consistency before returning BtcWallet.
+	// Enforce watch-only custody consistency and perform any requested
+	// legacy KVDB watch-only conversion before returning BtcWallet so
+	// callers reading InternalWallet() observe the converted wallet.
 	if w.IsWatchOnly() && !cfg.WatchOnly {
 		cleanupOwned()
 		return nil, fmt.Errorf("wallet is watch-only but we expect " +
 			"it not to be; check if remote signing was disabled " +
 			"by accident")
+	}
+
+	if !w.IsWatchOnly() && cfg.WatchOnly && cfg.MigrateWatchOnly {
+		newMgr, newWallet, err := migrateKVDBWalletToWatchOnly(
+			ctx, mgr, mgrCfg, pubPass, privPass, cfg.NetParams,
+			chainKeyScope,
+		)
+		if err != nil {
+			mgr = nil
+			cleanupOwned()
+			return nil, err
+		}
+
+		mgr = newMgr
+		w = newWallet
 	}
 
 	finalWallet := &BtcWallet{
@@ -249,6 +278,155 @@ func New(cfg Config, blockCache *blockcache.BlockCache) (*BtcWallet, error) {
 	)
 
 	return finalWallet, nil
+}
+
+// ensureKVDBScope fetches or initializes a waddrmgr scoped key manager within
+// an open read-write KVDB tx.
+func ensureKVDBScope(ns walletdb.ReadWriteBucket, addrMgr *waddrmgr.Manager,
+	scope waddrmgr.KeyScope, schema waddrmgr.ScopeAddrSchema) (
+	waddrmgr.AccountStore, error) {
+
+	scopedStore, err := addrMgr.FetchScopedKeyManager(scope)
+	if waddrmgr.IsError(err, waddrmgr.ErrScopeNotFound) {
+		scopedStore, err = addrMgr.NewScopedKeyManager(
+			ns, scope, schema,
+		)
+	}
+
+	return scopedStore, err
+}
+
+// ensureKVDBScopesAndAccounts initializes any missing default scopes and
+// purpose-1017 Lightning key-family accounts 0..255 inside one KVDB tx before
+// purging private key material.
+func ensureKVDBScopesAndAccounts(ns walletdb.ReadWriteBucket,
+	addrMgr *waddrmgr.Manager, privPass []byte,
+	chainKeyScope waddrmgr.KeyScope) error {
+
+	if err := addrMgr.Unlock(ns, privPass); err != nil {
+		return err
+	}
+
+	for _, scope := range LndDefaultKeyScopes {
+		schema := waddrmgr.ScopeAddrMap[scope]
+		if _, err := ensureKVDBScope(
+			ns, addrMgr, scope, schema,
+		); err != nil {
+			return err
+		}
+	}
+
+	lnSchema := waddrmgr.ScopeAddrMap[waddrmgr.KeyScopeBIP0084]
+	lnStore, err := ensureKVDBScope(ns, addrMgr, chainKeyScope, lnSchema)
+	if err != nil {
+		return err
+	}
+
+	lnScopedMgr, ok := lnStore.(*waddrmgr.ScopedKeyManager)
+	if !ok {
+		return fmt.Errorf("unexpected purpose-1017 scope store %T",
+			lnStore)
+	}
+
+	for acct := uint32(1); acct <= maxLightningKeyFamilyAccount; acct++ {
+		_, err := lnScopedMgr.AccountName(ns, acct)
+		if err == nil {
+			continue
+		}
+		if !waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound) {
+			return err
+		}
+
+		if err := lnScopedMgr.NewRawAccount(ns, acct); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// migrateKVDBWalletToWatchOnly stops the active Manager, ensures default scopes
+// and Lightning key-family accounts 0..255 exist inside a single KVDB tx while
+// converting waddrmgr to watch-only, and restarts Manager.
+//
+// Deprecated: Retained strictly for migrating legacy KVDB wallets (slated for
+// removal when KVDB wallet support is retired); native SQL wallets enforce
+// immutable watch-only custody at creation time per ADR-0012.
+func migrateKVDBWalletToWatchOnly(ctx context.Context, mgr *base.Manager,
+	mgrCfg base.ManagerConfig, pubPass, privPass []byte,
+	netParams *chaincfg.Params,
+	chainKeyScope waddrmgr.KeyScope) (*base.Manager, *base.Wallet, error) {
+
+	if mgr == nil || mgrCfg.OpenKVDB == nil {
+		return nil, nil, errors.New("watch-only migration requires " +
+			"active KVDB manager and opener")
+	}
+
+	if err := mgr.Stop(); err != nil {
+		return nil, nil, fmt.Errorf("stop wallet manager before "+
+			"watch-only migration: %w", err)
+	}
+
+	kvDB, err := mgrCfg.OpenKVDB(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open kvdb for watch-only "+
+			"migration: %w", err)
+	}
+
+	convErr := walletdb.Update(kvDB, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
+		if ns == nil {
+			return errors.New("waddrmgr namespace bucket missing")
+		}
+
+		addrMgr, err := waddrmgr.Open(ns, pubPass, netParams)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			addrMgr.Close()
+		}()
+
+		err = ensureKVDBScopesAndAccounts(
+			ns, addrMgr, privPass, chainKeyScope,
+		)
+		if err != nil {
+			return err
+		}
+
+		return addrMgr.ConvertToWatchingOnly(ns)
+	})
+	closeErr := kvDB.Close()
+	if convErr != nil {
+		return nil, nil, fmt.Errorf("convert kvdb wallet to "+
+			"watch-only: %w", convErr)
+	}
+	if closeErr != nil {
+		return nil, nil, fmt.Errorf("close kvdb after watch-only "+
+			"migration: %w", closeErr)
+	}
+
+	mgrCfg.KVDBPubPassphrase = pubPass
+	newMgr, err := base.NewManager(ctx, mgrCfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	wallets, err := newMgr.Start(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(wallets) == 0 {
+		_ = newMgr.Stop()
+		return nil, nil, errors.New("watch-only wallet missing after " +
+			"migration")
+	}
+	if !wallets[0].IsWatchOnly() {
+		_ = newMgr.Stop()
+		return nil, nil, errors.New("wallet remained spendable after " +
+			"watch-only migration")
+	}
+
+	return newMgr, wallets[0], nil
 }
 
 // openOrCreateManagedWallet starts the supplied chain source, initializes a
@@ -353,6 +531,39 @@ func ensureDefaultScopes(ctx context.Context, w base.AccountManager) error {
 	return nil
 }
 
+// ensureLightningAccounts creates any missing purpose-1017 accounts 0..255 on a
+// spendable wallet so ListAccounts exports all Lightning key-family XPubs.
+func ensureLightningAccounts(ctx context.Context, w base.AccountManager,
+	chainKeyScope waddrmgr.KeyScope) error {
+
+	existing, err := w.ListAccountsByScope(ctx, chainKeyScope)
+	if err != nil && !keychain.IsAccountNotFoundErr(err) {
+		return err
+	}
+
+	haveAcct := make(map[uint32]bool, len(existing))
+	for i := range existing {
+		if existing[i].AccountNumber != nil {
+			haveAcct[uint32(*existing[i].AccountNumber)] = true
+		}
+	}
+
+	for acct := uint32(0); acct <= maxLightningKeyFamilyAccount; acct++ {
+		if haveAcct[acct] {
+			continue
+		}
+
+		err := keychain.EnsureLightningAccount(
+			ctx, w, chainKeyScope, acct,
+		)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // ensureChainAccount creates a missing purpose-1017 account on demand under
 // accountMtx when a spendable wallet encounters an uninitialized custom family.
 func (b *BtcWallet) ensureChainAccount(ctx context.Context,
@@ -364,6 +575,31 @@ func (b *BtcWallet) ensureChainAccount(ctx context.Context,
 	return keychain.EnsureLightningAccount(
 		ctx, b.wallet, b.chainKeyScope, account,
 	)
+}
+
+// ensureAllLightningAccounts lazily initializes any missing purpose-1017
+// accounts 0..255 once on spendable wallets when listing accounts across the
+// Lightning key scope.
+func (b *BtcWallet) ensureAllLightningAccounts(ctx context.Context) error {
+	if b.wallet.IsWatchOnly() || b.lightningAcctsInit.Load() {
+		return nil
+	}
+
+	b.accountMtx.Lock()
+	defer b.accountMtx.Unlock()
+
+	if b.lightningAcctsInit.Load() {
+		return nil
+	}
+
+	err := ensureLightningAccounts(ctx, b.wallet, b.chainKeyScope)
+	if err != nil {
+		return err
+	}
+
+	b.lightningAcctsInit.Store(true)
+
+	return nil
 }
 
 // Start unlocks spendable wallets and ensures default on-chain key scopes are
@@ -572,17 +808,37 @@ func (b *BtcWallet) LastUnusedAddress(addrType lnwallet.AddressType,
 	return info.Addr, nil
 }
 
+// isKVDBInternalScope excludes protocol key scopes from lnd's
+// legacy wallet ownership and spend eligibility.
+func (b *BtcWallet) isKVDBInternalScope(info *base.AddressInfo) bool {
+	if !b.isKVDBBackend() {
+		return false
+	}
+
+	// A full root origin and a named XPub child both identify their scope.
+	// Raw imported keys have neither and remain eligible here.
+	if info.Derivation != nil {
+		return !waddrmgr.IsDefaultScope(info.Derivation.KeyScope)
+	}
+
+	return info.ChildPath != nil &&
+		!waddrmgr.IsDefaultScope(info.ChildPath.KeyScope)
+}
+
 // IsOurAddress checks if the passed address belongs to this wallet.
 //
 // This is a part of the WalletController interface.
 func (b *BtcWallet) IsOurAddress(a address.Address) bool {
-	_, err := b.wallet.GetAddressInfo(
-		context.Background(), base.GetAddressInfoQuery{
-			Addr:        a,
-			SkipBalance: true,
-		},
-	)
-	return err == nil
+	ctx := context.Background()
+	info, err := b.wallet.GetAddressInfo(ctx, base.GetAddressInfoQuery{
+		Addr:        a,
+		SkipBalance: true,
+	})
+	if err != nil {
+		return false
+	}
+
+	return !b.isKVDBInternalScope(&info)
 }
 
 // AddressInfo returns the information about an address, if it's known to this
@@ -598,6 +854,9 @@ func (b *BtcWallet) AddressInfo(a address.Address) (*base.AddressInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := b.enrichAddressDerivation(ctx, &info, nil); err != nil {
+		return nil, err
+	}
 
 	return &info, nil
 }
@@ -611,6 +870,47 @@ func scopeListAddrType(scope waddrmgr.KeyScope) (waddrmgr.AddressType, bool) {
 	}
 
 	return schema.ExternalAddrType, true
+}
+
+// enrichAddressDerivation completes the origin of a named XPub child when
+// the account's extended public key and root fingerprint identify it. Address
+// listings already have the account, while single lookups fetch the owner.
+func (b *BtcWallet) enrichAddressDerivation(ctx context.Context,
+	info *base.AddressInfo, acct *base.AccountInfo) error {
+
+	child := info.ChildPath
+	if child == nil {
+		return nil
+	}
+
+	if acct == nil {
+		var err error
+		acct, err = b.wallet.GetAccount(
+			ctx, child.KeyScope, child.AccountName,
+		)
+		if err != nil {
+			return err
+		}
+	}
+
+	if acct.MasterKeyFingerprint == nil {
+		return nil
+	}
+
+	index, ok, err := ResolveAccountIndex(acct)
+	if err != nil || !ok {
+		return err
+	}
+
+	info.Derivation = &base.AddressDerivation{
+		KeyScope:             child.KeyScope,
+		Account:              index,
+		Branch:               child.Branch,
+		Index:                child.Index,
+		MasterKeyFingerprint: uint32(*acct.MasterKeyFingerprint),
+	}
+
+	return nil
 }
 
 // importedAddrTypesForScope maps a default BIP key scope to the raw imported
@@ -655,9 +955,44 @@ func (b *BtcWallet) kvdbImportedAccounts(
 	return out, nil
 }
 
-// listAccountByNameAndScope fetches a single named account within keyScope.
+// parseLightningAccountName parses canonical purpose-1017 account names
+// ("default" -> 0 and "act:<n>" -> n in 1..maxLightningKeyFamilyAccount).
+func parseLightningAccountName(name string) (uint32, bool) {
+	if name == lnwallet.DefaultAccountName {
+		return 0, true
+	}
+
+	suffix, ok := strings.CutPrefix(name, "act:")
+	if !ok || suffix == "" {
+		return 0, false
+	}
+
+	parsed, err := strconv.ParseUint(suffix, 10, 32)
+	if err != nil || parsed == 0 ||
+		parsed > uint64(maxLightningKeyFamilyAccount) {
+
+		return 0, false
+	}
+	if strconv.FormatUint(parsed, 10) != suffix {
+		return 0, false
+	}
+
+	return uint32(parsed), true
+}
+
+// listAccountByNameAndScope fetches a single named account within keyScope,
+// lazily ensuring canonical purpose-1017 accounts on spendable wallets.
 func (b *BtcWallet) listAccountByNameAndScope(ctx context.Context, name string,
 	keyScope waddrmgr.KeyScope) ([]*base.AccountInfo, error) {
+
+	if !b.wallet.IsWatchOnly() && keyScope == b.chainKeyScope {
+		if acctNum, ok := parseLightningAccountName(name); ok {
+			err := b.ensureChainAccount(ctx, acctNum)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	account, err := b.wallet.GetAccount(ctx, keyScope, name)
 	if err != nil {
@@ -667,9 +1002,16 @@ func (b *BtcWallet) listAccountByNameAndScope(ctx context.Context, name string,
 	return []*base.AccountInfo{account}, nil
 }
 
-// listAccountsByScope returns all accounts in keyScope.
+// listAccountsByScope returns all accounts in keyScope, lazily initializing
+// purpose-1017 key-family accounts when listing b.chainKeyScope.
 func (b *BtcWallet) listAccountsByScope(ctx context.Context,
 	keyScope waddrmgr.KeyScope) ([]*base.AccountInfo, error) {
+
+	if keyScope == b.chainKeyScope {
+		if err := b.ensureAllLightningAccounts(ctx); err != nil {
+			return nil, err
+		}
+	}
 
 	accounts, err := b.wallet.ListAccountsByScope(ctx, keyScope)
 	if err != nil && !keychain.IsAccountNotFoundErr(err) {
@@ -772,6 +1114,10 @@ func isLndDefaultScope(scope waddrmgr.KeyScope) bool {
 // purpose-1017 accounts across the wallet.
 func (b *BtcWallet) listAllAccounts(
 	ctx context.Context) ([]*base.AccountInfo, error) {
+
+	if err := b.ensureAllLightningAccounts(ctx); err != nil {
+		return nil, err
+	}
 
 	allAccounts, err := b.wallet.ListAccounts(ctx)
 	if err != nil && !keychain.IsAccountNotFoundErr(err) {
@@ -956,6 +1302,18 @@ func (b *BtcWallet) ListAddresses(name string,
 		if len(listedAddrs) == 0 {
 			continue
 		}
+
+		// Only numberless children need an origin. The listed account
+		// identifies their XPub without another wallet query.
+		for i := range listedAddrs {
+			err := b.enrichAddressDerivation(
+				ctx, &listedAddrs[i], accntDetails,
+			)
+			if err != nil {
+				return nil, err
+			}
+		}
+
 		if isLndCustom {
 			sortCustomListedAddrs(listedAddrs)
 		}
@@ -1259,6 +1617,45 @@ func (b *BtcWallet) isImmatureCoinbase(utxo *base.Utxo) bool {
 		utxo.Confirmations < int32(b.netParams.CoinbaseMaturity)
 }
 
+// isInternalScopeKVDBAddr reports whether addr belongs to a non-default
+// internal key scope (such as purpose 1017) on a legacy KVDB backend. Native
+// SQL backends exclude NoChainSync accounts at the store layer, whereas
+// waddrmgr-backed KVDB stores index derived internal-scope keys as P2WPKH
+// addresses and can record credits when a relevant tx also touches a default
+// wallet scope.
+func (b *BtcWallet) isInternalScopeKVDBAddr(ctx context.Context,
+	addr address.Address) bool {
+
+	if !b.isKVDBBackend() {
+		return false
+	}
+	if _, ok := addr.(*address.AddressWitnessPubKeyHash); !ok {
+		return false
+	}
+
+	info, err := b.wallet.GetAddressInfo(ctx, base.GetAddressInfoQuery{
+		Addr:        addr,
+		SkipBalance: true,
+	})
+	if err != nil {
+		return false
+	}
+
+	return b.isKVDBInternalScope(&info)
+}
+
+// isInternalScopeKVDBUTXO reports whether utxo is a legacy KVDB credit
+// recorded for a non-default internal key scope.
+func (b *BtcWallet) isInternalScopeKVDBUTXO(ctx context.Context,
+	utxo *base.Utxo) bool {
+
+	if utxo.AddressType != waddrmgr.WitnessPubKey {
+		return false
+	}
+
+	return b.isInternalScopeKVDBAddr(ctx, utxo.Address)
+}
+
 // isEligibleAutoCoin reports whether utxo satisfies the wallet-wide eligibility
 // rules shared by automatic coin selection in SendOutputs, CreateSimpleTx,
 // FundPsbt, and ListUnspentWitness.
@@ -1267,6 +1664,7 @@ func (b *BtcWallet) isEligibleAutoCoin(ctx context.Context,
 
 	return !utxo.Locked && !utxo.HasConflictingTx &&
 		!b.isImmatureCoinbase(utxo) &&
+		!b.isInternalScopeKVDBUTXO(ctx, utxo) &&
 		witnessAddressType(utxo.PkScript) != lnwallet.UnknownAddressType
 }
 
@@ -1285,7 +1683,8 @@ func (b *BtcWallet) validateManualSimpleTxUtxo(ctx context.Context,
 	}
 	if utxo.Account != lnwallet.DefaultAccountName ||
 		utxo.Confirmations < minConfs || utxo.HasConflictingTx ||
-		b.isImmatureCoinbase(utxo) {
+		b.isImmatureCoinbase(utxo) ||
+		b.isInternalScopeKVDBUTXO(ctx, utxo) {
 
 		return nil, base.ErrUtxoNotEligible
 	}
