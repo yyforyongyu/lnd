@@ -2,6 +2,7 @@ package btcwallet
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -141,7 +142,7 @@ func (b *BtcWallet) FundPsbt(packet *psbt.Packet, minConfs int32,
 
 	// Let the wallet handle coin selection and/or fee estimation based on
 	// the partial TX information in the packet.
-	return b.wallet.FundPsbt(
+	return b.wallet.FundPsbtDeprecated(
 		packet, keyScope, minConfs, accountNum, feeSatPerKB,
 		strategy, opts...,
 	)
@@ -175,7 +176,10 @@ func (b *BtcWallet) SignPsbt(packet *psbt.Packet) ([]uint32, error) {
 	// there are inputs that we don't know how to sign, we won't return any
 	// error. So it's possible we're not the final signer.
 	tx := packet.UnsignedTx
-	prevOutputFetcher := wallet.PsbtPrevOutputFetcher(packet)
+	prevOutputFetcher, err := wallet.PsbtPrevOutputFetcher(packet)
+	if err != nil {
+		return nil, err
+	}
 	sigHashes := txscript.NewTxSigHashes(tx, prevOutputFetcher)
 	for idx := range tx.TxIn {
 		in := &packet.Inputs[idx]
@@ -207,7 +211,15 @@ func (b *BtcWallet) SignPsbt(packet *psbt.Packet) ([]uint32, error) {
 		// it's a BIP49/84 key for normal on-chain funds or a key of the
 		// custom purpose 1017 key scope.
 		derivationInfo := in.Bip32Derivation[0]
-		privKey, err := b.deriveKeyByBIP32Path(derivationInfo.Bip32Path)
+		walletPath, err := b.resolveBIP32Path(derivationInfo.Bip32Path)
+		if err != nil {
+			log.Warnf("SignPsbt: Skipping input %d, error "+
+				"resolving signing path: %v", idx, err)
+			continue
+		}
+		privKey, err := b.derivePrivKeyByBIP32Path(
+			context.Background(), walletPath,
+		)
 		if err != nil {
 			log.Warnf("SignPsbt: Skipping input %d, error "+
 				"deriving signing key: %v", idx, err)
@@ -604,7 +616,7 @@ func (b *BtcWallet) FinalizePsbt(packet *psbt.Packet, accountName string) error 
 		accountNum = account
 	}
 
-	return b.wallet.FinalizePsbt(keyScope, accountNum, packet)
+	return b.wallet.FinalizePsbtDeprecated(keyScope, accountNum, packet)
 }
 
 // DecorateInputs fetches the UTXO information of all inputs it can identify and
@@ -616,7 +628,7 @@ func (b *BtcWallet) FinalizePsbt(packet *psbt.Packet, accountName string) error 
 func (b *BtcWallet) DecorateInputs(packet *psbt.Packet,
 	failOnUnknown bool) error {
 
-	return b.wallet.DecorateInputs(packet, failOnUnknown)
+	return b.wallet.DecorateInputsDeprecated(packet, failOnUnknown)
 }
 
 // lookupFirstCustomAccount returns the first custom account found. In theory,

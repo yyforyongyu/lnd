@@ -81,13 +81,39 @@ var (
 		"the default imported account")
 )
 
+// ManagedWallet is the wallet used by BtcWallet and its internal callers.
+//
+//nolint:interfacebloat // One seam composes the roles of the adapter's wallet.
+type ManagedWallet interface {
+	// Keep the existing method set until the loader and each
+	// remaining legacy wallet consumer have migrated.
+	base.Interface
+
+	base.Controller
+	base.AccountManager
+	base.AddressManager
+	base.UtxoManager
+	base.TxCreator
+	base.TxReader
+	base.TxWriter
+	base.TxSubscriber
+
+	base.TxPublisher
+	base.PsbtManager
+	base.UnsafeSigner
+
+	IsWatchOnly() bool
+}
+
+var _ ManagedWallet = (*base.Wallet)(nil)
+
 // BtcWallet is an implementation of the lnwallet.WalletController interface
 // backed by an active instance of btcwallet. At the time of the writing of
 // this documentation, this implementation requires a full btcd node to
 // operate.
 type BtcWallet struct {
-	// wallet is an active instance of btcwallet.
-	wallet base.Interface
+	// wallet provides the btcwallet operations used by this adapter.
+	wallet ManagedWallet
 
 	chain chain.Interface
 
@@ -300,10 +326,22 @@ func (b *BtcWallet) BackEnd() string {
 	return ""
 }
 
-// InternalWallet returns a pointer to the internal base wallet which is the
-// core of btcwallet.
-func (b *BtcWallet) InternalWallet() base.Interface {
+// InternalWallet returns the managed wallet accepted by its callers.
+func (b *BtcWallet) InternalWallet() ManagedWallet {
 	return b.wallet
+}
+
+// ensureChainAccount creates a missing purpose-1017 account on demand under
+// accountMtx when a spendable wallet encounters an uninitialized custom family.
+func (b *BtcWallet) ensureChainAccount(ctx context.Context,
+	account uint32) error {
+
+	b.accountMtx.Lock()
+	defer b.accountMtx.Unlock()
+
+	return keychain.EnsureLightningAccount(
+		ctx, b.wallet, b.chainKeyScope, account,
+	)
 }
 
 // Start initializes the underlying rpc connection, the wallet itself, and
@@ -328,8 +366,12 @@ func (b *BtcWallet) Start() error {
 	// order to properly generate the keys required for signing various
 	// contracts. If this is a watch-only wallet, we don't have any private
 	// keys and therefore unlocking is not necessary.
+	// Start the legacy wallet locker before UnlockDeprecated
+	// so freshly created wallets can service the unlock request.
+	b.wallet.StartDeprecated()
+
 	if !walletIsWatchOnly {
-		if err := b.wallet.Unlock(b.cfg.PrivatePass, nil); err != nil {
+		if err := b.wallet.UnlockDeprecated(b.cfg.PrivatePass, nil); err != nil {
 			return err
 		}
 
@@ -379,6 +421,11 @@ func (b *BtcWallet) Start() error {
 		scope = manager
 	}
 
+	scopedMgr, ok := scope.(*waddrmgr.ScopedKeyManager)
+	if !ok {
+		return fmt.Errorf("unexpected scope manager type %T", scope)
+	}
+
 	// If the wallet is not watch-only atm, and the user wants to migrate it
 	// to watch-only, we will set `convertToWatchOnly` to true so the wallet
 	// accounts are created and converted.
@@ -389,7 +436,7 @@ func (b *BtcWallet) Start() error {
 	// create accounts for all the key families we're going to use. This
 	// will make it possible to list all the account/family xpubs in the
 	// wallet list RPC.
-	err = b.wallet.InitAccounts(scope, convertToWatchOnly, 255)
+	err = b.wallet.InitAccounts(scopedMgr, convertToWatchOnly, 255)
 	if err != nil {
 		return err
 	}
@@ -399,9 +446,6 @@ func (b *BtcWallet) Start() error {
 	if err := b.chain.Start(context.Background()); err != nil {
 		return err
 	}
-
-	// Start the underlying btcwallet core.
-	b.wallet.Start()
 
 	// Pass the rpc client into the wallet so it can sync up to the
 	// current main chain.
@@ -415,7 +459,7 @@ func (b *BtcWallet) Start() error {
 //
 // This is a part of the WalletController interface.
 func (b *BtcWallet) Stop() error {
-	b.wallet.Stop()
+	b.wallet.StopDeprecated()
 
 	b.wallet.WaitForShutdown()
 
@@ -538,7 +582,7 @@ func (b *BtcWallet) NewAddress(t lnwallet.AddressType, change bool,
 	if change {
 		return b.wallet.NewChangeAddress(account, keyScope)
 	}
-	return b.wallet.NewAddress(account, keyScope)
+	return b.wallet.NewAddressDeprecated(account, keyScope)
 }
 
 // LastUnusedAddress returns the last *unused* address known by the wallet. An
@@ -579,7 +623,7 @@ func (b *BtcWallet) IsOurAddress(a address.Address) bool {
 func (b *BtcWallet) AddressInfo(a address.Address) (waddrmgr.ManagedAddress,
 	error) {
 
-	return b.wallet.AddressInfo(a)
+	return b.wallet.AddressInfoDeprecated(a)
 }
 
 // ListAccounts retrieves all accounts belonging to the wallet by default. A
@@ -736,7 +780,7 @@ func (b *BtcWallet) ListAddresses(name string,
 	addressBalance := make(map[string]btcutil.Amount)
 
 	// Retrieve all the unspent ouputs.
-	outputs, err := b.wallet.ListUnspent(0, math.MaxInt32, "")
+	outputs, err := b.wallet.ListUnspentDeprecated(0, math.MaxInt32, "")
 	if err != nil {
 		return nil, err
 	}
@@ -969,7 +1013,7 @@ func (b *BtcWallet) ImportAccount(name string, accountPubKey *hdkeychain.Extende
 	}
 
 	if !dryRun {
-		accountProps, err := b.wallet.ImportAccount(
+		accountProps, err := b.wallet.ImportAccountDeprecated(
 			name, accountPubKey, masterKeyFingerprint, addrType,
 		)
 		if err != nil {
@@ -1012,7 +1056,7 @@ func (b *BtcWallet) ImportAccount(name string, accountPubKey *hdkeychain.Extende
 func (b *BtcWallet) ImportPublicKey(pubKey *btcec.PublicKey,
 	addrType waddrmgr.AddressType) error {
 
-	return b.wallet.ImportPublicKey(pubKey, addrType)
+	return b.wallet.ImportPublicKeyDeprecated(pubKey, addrType)
 }
 
 // ImportTaprootScript imports a user-provided taproot script into the address
@@ -1030,7 +1074,7 @@ func (b *BtcWallet) ImportTaprootScript(scope waddrmgr.KeyScope,
 	// know what a v2 witness version would look like at this point.
 	const witnessVersionTaproot byte = 1
 
-	return b.wallet.ImportTaprootScript(
+	return b.wallet.ImportTaprootScriptDeprecated(
 		scope, tapscript, nil, witnessVersionTaproot, isSecretScript,
 	)
 }
@@ -1150,7 +1194,7 @@ func (b *BtcWallet) LeaseOutput(id wtxmgr.LockID, op wire.OutPoint,
 		return time.Time{}, wtxmgr.ErrOutputAlreadyLocked
 	}
 
-	return b.wallet.LeaseOutput(id, op, duration)
+	return b.wallet.LeaseOutputDeprecated(id, op, duration)
 }
 
 // LeaseOutputWithOptions locks an output and applies optional persisted lease
@@ -1169,31 +1213,27 @@ func (b *BtcWallet) LeaseOutputWithOptions(id wtxmgr.LockID,
 		return time.Time{}, wtxmgr.ErrOutputAlreadyLocked
 	}
 
-	var lockOpts []wtxmgr.LockOutputOption
-	if opts.ReleaseAfterSpendConfs > 0 {
-		lockOpts = append(
-			lockOpts,
-			wtxmgr.WithReleaseAfterSpend(
-				opts.ReleaseAfterSpendConfs,
-			),
+	if opts.ReleaseAfterSpendConfs == 0 {
+		return b.wallet.LeaseOutputDeprecated(id, op, duration)
+	}
+
+	if opts.ReleaseAfterSpendConfs != 1 {
+		return time.Time{}, fmt.Errorf(
+			"unsupported release-after-spend confirmation depth: %d",
+			opts.ReleaseAfterSpendConfs,
 		)
 	}
 
-	lockedUntil, err := b.wallet.LeaseOutputWithOptions(
-		id, op, duration, lockOpts...,
+	return b.wallet.LeaseOutput(
+		context.Background(), id, op, duration, base.WithNoExpiry(),
 	)
-	if err != nil {
-		return time.Time{}, err
-	}
-
-	return lockedUntil, nil
 }
 
 // ListLeasedOutputs returns a list of all currently locked outputs.
 func (b *BtcWallet) ListLeasedOutputs() ([]*base.ListLeasedOutputResult,
 	error) {
 
-	return b.wallet.ListLeasedOutputs()
+	return b.wallet.ListLeasedOutputsDeprecated()
 }
 
 // ReleaseOutput unlocks an output, allowing it to be available for coin
@@ -1202,7 +1242,22 @@ func (b *BtcWallet) ListLeasedOutputs() ([]*base.ListLeasedOutputResult,
 //
 // NOTE: This method requires the global coin selection lock to be held.
 func (b *BtcWallet) ReleaseOutput(id wtxmgr.LockID, op wire.OutPoint) error {
-	return b.wallet.ReleaseOutput(id, op)
+	return b.wallet.ReleaseOutputDeprecated(id, op)
+}
+
+// witnessAddressType maps a standard witness output script to its
+// lnwallet.AddressType or UnknownAddressType.
+func witnessAddressType(pkScript []byte) lnwallet.AddressType {
+	switch {
+	case txscript.IsPayToWitnessPubKeyHash(pkScript):
+		return lnwallet.WitnessPubKey
+	case txscript.IsPayToScriptHash(pkScript):
+		return lnwallet.NestedWitnessPubKey
+	case txscript.IsPayToTaproot(pkScript):
+		return lnwallet.TaprootPubkey
+	default:
+		return lnwallet.UnknownAddressType
+	}
 }
 
 // ListUnspentWitness returns all unspent outputs which are version 0 witness
@@ -1221,7 +1276,7 @@ func (b *BtcWallet) ListUnspentWitness(minConfs, maxConfs int32,
 	accountFilter string) ([]*lnwallet.Utxo, error) {
 
 	// First, grab all the unfiltered currently unspent outputs.
-	unspentOutputs, err := b.wallet.ListUnspent(
+	unspentOutputs, err := b.wallet.ListUnspentDeprecated(
 		minConfs, maxConfs, accountFilter,
 	)
 	if err != nil {
@@ -1237,17 +1292,9 @@ func (b *BtcWallet) ListUnspentWitness(minConfs, maxConfs int32,
 			return nil, err
 		}
 
-		addressType := lnwallet.UnknownAddressType
-		if txscript.IsPayToWitnessPubKeyHash(pkScript) {
-			addressType = lnwallet.WitnessPubKey
-		} else if txscript.IsPayToScriptHash(pkScript) {
-			// TODO(roasbeef): This assumes all p2sh outputs returned by the
-			// wallet are nested p2pkh. We can't check the redeem script because
-			// the btcwallet service does not include it.
-			addressType = lnwallet.NestedWitnessPubKey
-		} else if txscript.IsPayToTaproot(pkScript) {
-			addressType = lnwallet.TaprootPubkey
-		}
+		// The wallet does not expose the redeem script for P2SH
+		// outputs, so preserve their nested witness mapping.
+		addressType := witnessAddressType(pkScript)
 
 		if addressType == lnwallet.WitnessPubKey ||
 			addressType == lnwallet.NestedWitnessPubKey ||
@@ -1832,7 +1879,7 @@ type txSubscriptionClient struct {
 	confirmed   chan *lnwallet.TransactionDetail
 	unconfirmed chan *lnwallet.TransactionDetail
 
-	w base.Interface
+	w ManagedWallet
 
 	wg   sync.WaitGroup
 	quit chan struct{}

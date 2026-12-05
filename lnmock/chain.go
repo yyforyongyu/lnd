@@ -2,14 +2,17 @@ package lnmock
 
 import (
 	"context"
+	"sync"
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil/v2/gcs"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/stretchr/testify/mock"
 )
 
@@ -184,6 +187,15 @@ func (m *MockChain) Notifications() <-chan interface{} {
 	return args.Get(0).(<-chan interface{})
 }
 
+// SubscribeChainEvents returns the mocked chain event subscription.
+func (m *MockChain) SubscribeChainEvents(
+	ctx context.Context) chain.EventSubscription {
+
+	args := m.Called(ctx)
+
+	return args.Get(0).(chain.EventSubscription)
+}
+
 func (m *MockChain) BackEnd() string {
 	args := m.Called()
 
@@ -271,4 +283,47 @@ func (m *MockChain) GetBlockHeaders(
 	}
 
 	return args.Get(0).([]*wire.BlockHeader), args.Error(1)
+}
+
+// NewIdleEventSubscription constructs a btcwallet mock.EventSubscription whose
+// delivery and termination channels stay idle until Cancel and delegate live
+// watches to m.
+func NewIdleEventSubscription(m *MockChain) *bwmock.EventSubscription {
+	blockEvents := make(chan chain.Event)
+	mempoolTxns := make(chan *wtxmgr.TxRecord)
+	done := make(chan struct{})
+	var closeOnce sync.Once
+
+	sub := &bwmock.EventSubscription{}
+	sub.On("BlockEvents").Return(
+		(<-chan chain.Event)(blockEvents),
+	).Maybe()
+	sub.On("MempoolTxns").Return(
+		(<-chan *wtxmgr.TxRecord)(mempoolTxns),
+	).Maybe()
+	sub.On("Done").Return((<-chan struct{})(done)).Maybe()
+	sub.On("Err").Return(context.Canceled).Maybe()
+	sub.On("Cancel").Run(func(mock.Arguments) {
+		closeOnce.Do(func() {
+			close(blockEvents)
+			close(mempoolTxns)
+			close(done)
+		})
+	}).Return().Maybe()
+	sub.On("WatchAddrs",
+		mock.Anything, mock.Anything,
+	).Return(
+		func(ctx context.Context, addrs []address.Address) error {
+			return m.WatchAddrsFromTip(ctx, addrs)
+		},
+	).Maybe()
+	sub.On("WatchOutputs",
+		mock.Anything, mock.Anything,
+	).Return(
+		func(_ context.Context, points []*wire.OutPoint) error {
+			return m.NotifySpent(points)
+		},
+	).Maybe()
+
+	return sub
 }

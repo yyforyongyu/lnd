@@ -1,10 +1,12 @@
 package btcwallet
 
 import (
+	"context"
 	"math"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/rpcclient"
@@ -21,13 +23,13 @@ import (
 
 // lockedOutpointWallet simulates an output held by btcwallet's memory locker.
 type lockedOutpointWallet struct {
-	wallet.Interface
+	ManagedWallet
 	leaseCalled bool
 }
 
 // syncStateWallet is a minimal wallet backend for testing IsSynced.
 type syncStateWallet struct {
-	wallet.Interface
+	ManagedWallet
 
 	chainSynced bool
 	syncState   waddrmgr.BlockStamp
@@ -49,12 +51,33 @@ func (w *lockedOutpointWallet) LockedOutpoint(wire.OutPoint) bool {
 	return true
 }
 
-// LeaseOutput records an unexpected attempt to lease the locked output.
-func (w *lockedOutpointWallet) LeaseOutput(wtxmgr.LockID, wire.OutPoint,
+// LeaseOutputDeprecated records an unexpected attempt to lease the locked output.
+func (w *lockedOutpointWallet) LeaseOutputDeprecated(wtxmgr.LockID, wire.OutPoint,
 	time.Duration) (time.Time, error) {
 
 	w.leaseCalled = true
 	return time.Time{}, nil
+}
+
+// derivePrivKeyByBIP32PathForTest resolves path via BtcWallet.resolveBIP32Path
+// and derives the corresponding private key from the internal wallet for test
+// fixtures.
+func derivePrivKeyByBIP32PathForTest(w *BtcWallet,
+	path []uint32) (*btcec.PrivateKey, error) {
+
+	ctx := context.Background()
+
+	walletPath, err := w.resolveBIP32Path(path)
+	if err != nil {
+		return nil, err
+	}
+
+	privKey, err := w.derivePrivKeyByBIP32Path(ctx, walletPath)
+	if err != nil {
+		return nil, err
+	}
+
+	return privKey, nil
 }
 
 // TestLeaseOutputRejectsInMemoryLock verifies that the legacy lease path
