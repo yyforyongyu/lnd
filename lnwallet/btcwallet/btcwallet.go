@@ -592,8 +592,52 @@ func (b *BtcWallet) AddressInfo(a address.Address) (*base.AddressInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := b.enrichAddressDerivation(ctx, &info, nil); err != nil {
+		return nil, err
+	}
 
 	return &info, nil
+}
+
+// enrichAddressDerivation completes the origin of a named XPub child when
+// the account's extended public key and root fingerprint identify it. Address
+// listings already have the account, while single lookups fetch the owner.
+func (b *BtcWallet) enrichAddressDerivation(ctx context.Context,
+	info *base.AddressInfo, acct *base.AccountInfo) error {
+
+	child := info.ChildPath
+	if child == nil {
+		return nil
+	}
+
+	if acct == nil {
+		var err error
+		acct, err = b.wallet.GetAccount(
+			ctx, child.KeyScope, child.AccountName,
+		)
+		if err != nil {
+			return err
+		}
+	}
+
+	if acct.MasterKeyFingerprint == nil {
+		return nil
+	}
+
+	index, ok, err := ResolveAccountIndex(acct)
+	if err != nil || !ok {
+		return err
+	}
+
+	info.Derivation = &base.AddressDerivation{
+		KeyScope:             child.KeyScope,
+		Account:              index,
+		Branch:               child.Branch,
+		Index:                child.Index,
+		MasterKeyFingerprint: uint32(*acct.MasterKeyFingerprint),
+	}
+
+	return nil
 }
 
 // importedAddrTypesForScope maps a default BIP key scope to the raw imported
