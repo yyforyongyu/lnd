@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -490,6 +491,52 @@ func TestUnlockWallet(t *testing.T) {
 	}
 }
 
+// TestFileBackedKVDBWalletDiscovery verifies that discovery and unlock can
+// use a legacy Bolt path when no custom opener or probe is configured.
+func TestFileBackedKVDBWalletDiscovery(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Reuse the test network and chain source but supply only the
+	// Bolt path for storage. The file starts absent.
+	testDir := t.TempDir()
+	cfg, _ := testManagerConfig(t, testDir)
+	dbDir := btcwallet.NetworkDir(testDir, testNetParams)
+	cfg.OpenKVDB = nil
+	cfg.DataSource = filepath.Join(dbDir, lncfg.WalletDBName)
+	service := walletunlocker.New(testNetParams, nil, false)
+	service.SetManagerConfig(cfg, nil)
+
+	// Act: Probe the missing store before creating the wallet.
+	exists, err := service.WalletExists()
+
+	// Assert: Discovery leaves wallet creation to an explicit request.
+	require.NoError(t, err)
+	require.False(t, exists)
+	require.NoFileExists(t, cfg.DataSource)
+
+	// Act: Create a real wallet and repeat discovery on the same path.
+	createTestWallet(t, testDir, testNetParams)
+	exists, err = service.WalletExists()
+
+	// Assert: The file-only probe finds the wallet after creation.
+	require.NoError(t, err)
+	require.True(t, exists)
+
+	// Act: Authenticate through the managed unlock path, which also probes
+	// the store before starting its Manager.
+	mgr, w, _, err := service.LoadAndUnlockManaged(
+		testPassword, testPassword, 0,
+	)
+
+	// Assert: The Manager can return the authenticated wallet without a
+	// separately configured opener.
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, mgr.Stop())
+	})
+	require.NotNil(t, w)
+}
+
 // TestChangeWalletPasswordNewRootKey tests that we can successfully change the
 // wallet's password needed to unlock it and rotate the root key for the
 // macaroons in the same process.
@@ -754,4 +801,146 @@ func assertPasswordChanged(t *testing.T, testDir string, newPassword []byte) {
 	// Close the db once done.
 	require.NoError(t, store.Close())
 	require.NoError(t, store.Backend.Close())
+}
+
+// nativeSQLiteManagerConfig gives each test a fresh native SQLite wallet store
+// and a static chain source so it can exercise wallet startup without a node.
+func nativeSQLiteManagerConfig(t *testing.T) wallet.ManagerConfig {
+	t.Helper()
+
+	return wallet.ManagerConfig{
+		Backend: wallet.DBBackendSQLite,
+		DataSource: filepath.Join(
+			t.TempDir(), lncfg.SqliteWalletDBName,
+		),
+		ChainParams: *testNetParams,
+		ChainSource: &chainreg.NoChainSource{
+			BestBlockTime: time.Now(),
+			GenesisHash:   testNetParams.GenesisHash,
+		},
+	}
+}
+
+// TestNativeSQLiteInitAndUnlockSuccess verifies pre-unlock native SQLite
+// wallet discovery, initialization, cleanup, and recovery-window unlock.
+func TestNativeSQLiteInitAndUnlockSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Configure a fresh native SQLite ManagerConfig and an
+	// aezeed cipher seed on a test UnlockerService.
+	mgrCfg := nativeSQLiteManagerConfig(t)
+
+	service := walletunlocker.New(testNetParams, nil, false)
+	service.SetManagerConfig(mgrCfg, nil)
+
+	exists, err := service.WalletExists()
+	require.NoError(t, err)
+	require.False(t, exists)
+
+	// The initial probe and an unlock attempt must leave a missing wallet
+	// uncreated so default startup still has no native database to reject.
+	_, _, _, err = service.LoadAndUnlockManaged(
+		testPassword, testPassword, 0,
+	)
+	require.ErrorContains(t, err, "wallet not found")
+	_, err = os.Stat(mgrCfg.DataSource)
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	seed, err := aezeed.New(
+		aezeed.CipherSeedVersion, &testEntropy, time.Now(),
+	)
+	require.NoError(t, err)
+
+	initMsg := &walletunlocker.WalletInitMsg{
+		Passphrase:     testPassword,
+		WalletSeed:     seed,
+		RecoveryWindow: testRecoveryWindow,
+	}
+
+	// Act: Initialize the SQLite wallet via CreateInitializedWallet,
+	// unload it, discover the existing wallet, and unlock with a
+	// recovery window.
+	ctx := t.Context()
+	initMgr, initWallet, _, err := service.
+		CreateInitializedWallet(ctx, initMsg, false)
+	require.NoError(t, err)
+	require.NotNil(t, initMgr)
+	require.NotNil(t, initWallet)
+	require.NoError(t, initMgr.Stop())
+
+	reopenSvc := walletunlocker.New(testNetParams, nil, false)
+	reopenSvc.SetManagerConfig(mgrCfg, nil)
+
+	reopenExists, err := reopenSvc.WalletExists()
+	require.NoError(t, err)
+	require.True(t, reopenExists)
+
+	mgr, w, rewind, err := reopenSvc.LoadAndUnlockManaged(
+		testPassword, testPassword, testRecoveryWindow,
+	)
+
+	// Assert: A recovery window resumes scanning without requesting an
+	// explicit birthday rewind. Close the opened Manager.
+	require.NoError(t, err)
+	require.NotNil(t, mgr)
+	require.NotNil(t, w)
+	require.NoError(t, mgr.Stop())
+	require.False(t, rewind)
+}
+
+// TestNativeSQLiteMultiWalletStoreRejected verifies that both wallet open
+// paths reject an ambiguous native SQL store.
+func TestNativeSQLiteMultiWalletStoreRejected(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create two wallets with the same passphrase so either
+	// could be unlocked by an implementation that picks the first.
+	ctx := t.Context()
+	mgrCfg := nativeSQLiteManagerConfig(t)
+	func() {
+		mgr, err := wallet.NewManager(ctx, mgrCfg)
+		require.NoError(t, err)
+		_, err = mgr.Start(ctx)
+		require.NoError(t, err)
+		// Release the fixture Manager before either public open.
+		defer func() { require.NoError(t, mgr.Stop()) }()
+
+		for _, name := range []string{
+			"backup", btcwallet.DefaultWalletName,
+		} {
+			_, err := mgr.Create(wallet.CreateWalletParams{
+				Name:              name,
+				Mode:              wallet.ModeGenSeed,
+				PrivatePassphrase: testPassword,
+			})
+			require.NoError(t, err)
+		}
+	}()
+
+	service := walletunlocker.New(testNetParams, nil, false)
+	service.SetManagerConfig(mgrCfg, nil)
+
+	// Act: Use the daemon's managed unlock path on the ambiguous store.
+	opened, _, _, err := service.LoadAndUnlockManaged(
+		testPassword, testPassword, 0,
+	)
+	if opened != nil {
+		// Release the store if a regressed unlock returns a Manager.
+		t.Cleanup(func() { require.NoError(t, opened.Stop()) })
+	}
+
+	// Assert: Unlock reports the ambiguity and returns no Manager.
+	require.ErrorContains(t, err, "multiple wallets")
+	require.Nil(t, opened)
+
+	// Act: Open the same store through the standalone constructor.
+	w, err := btcwallet.New(btcwallet.Config{ManagerConfig: &mgrCfg}, nil)
+	if w != nil {
+		// Avoid leaking the wallet if the constructor regresses.
+		t.Cleanup(func() { require.NoError(t, w.Stop()) })
+	}
+
+	// Assert: The constructor also refuses to return a wallet.
+	require.ErrorContains(t, err, "multiple wallets")
+	require.Nil(t, w)
 }
