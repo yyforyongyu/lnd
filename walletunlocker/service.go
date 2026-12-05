@@ -316,29 +316,47 @@ func (u *UnlockerService) walletExistsLocked(ctx context.Context) (bool,
 	if err != nil {
 		return false, err
 	}
-	if cfg.OpenKVDB == nil {
-		return false, nil
-	}
 
-	db, err := cfg.OpenKVDB(ctx)
-	if err != nil {
-		if os.IsNotExist(err) {
+	if cfg.Backend == wallet.DBBackendKVDB {
+		if cfg.OpenKVDB == nil {
 			return false, nil
 		}
 
+		db, err := cfg.OpenKVDB(ctx)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return false, nil
+			}
+
+			return false, err
+		}
+		defer func() {
+			_ = db.Close()
+		}()
+
+		exists := false
+		err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+			exists = tx.ReadBucket(waddrmgr.NamespaceKey) != nil
+			return nil
+		})
+
+		return exists, err
+	}
+
+	// Native SQL discovery opens the configured store long enough to
+	// check its wallet records. Release it before a request opens the
+	// wallet with its own recovery window and passphrase.
+	mgr, err := wallet.NewManager(ctx, cfg)
+	if err != nil {
 		return false, err
 	}
-	defer func() {
-		_ = db.Close()
-	}()
 
-	exists := false
-	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
-		exists = tx.ReadBucket(waddrmgr.NamespaceKey) != nil
-		return nil
-	})
+	wallets, err := mgr.Start(ctx)
+	if err != nil {
+		return false, err
+	}
 
-	return exists, err
+	return len(wallets) != 0, mgr.Stop()
 }
 
 // WalletExists returns whether a wallet exists on the configured storage
@@ -912,7 +930,7 @@ func (u *UnlockerService) CreateInitializedWallet(ctx context.Context,
 		return nil, nil, time.Time{}, nil, err
 	}
 
-	if !newWallet.IsWatchOnly() {
+	if cfg.Backend != wallet.DBBackendKVDB || !newWallet.IsWatchOnly() {
 		err = newWallet.Unlock(ctx, wallet.UnlockRequest{
 			Passphrase: password,
 			Timeout:    -1,
@@ -938,17 +956,22 @@ func (u *UnlockerService) LoadAndUnlockManaged(publicPw, privatePw []byte,
 
 	ctx := context.Background()
 
-	exists, err := u.walletExistsLocked(ctx)
-	if err != nil {
-		return nil, nil, false, nil, err
-	}
-	if !exists {
-		return nil, nil, false, nil, fmt.Errorf("wallet not found")
-	}
-
 	cfg, err := u.resolveManagerConfig(recoveryWindow, publicPw)
 	if err != nil {
 		return nil, nil, false, nil, err
+	}
+
+	// Probe legacy storage before opening its manager, which can create
+	// a database for a missing wallet.
+	if cfg.Backend == wallet.DBBackendKVDB {
+		exists, err := u.walletExistsLocked(ctx)
+		if err != nil {
+			return nil, nil, false, nil, err
+		}
+		if !exists {
+			return nil, nil, false, nil,
+				errors.New("wallet not found")
+		}
 	}
 
 	mgr, w, err := openAndUnlockWallet(ctx, cfg, privatePw)
@@ -962,7 +985,8 @@ func (u *UnlockerService) LoadAndUnlockManaged(publicPw, privatePw []byte,
 }
 
 // openAndUnlockWallet starts the request's Manager, checks for a wallet, and
-// unlocks it with password.
+// authenticates its passphrase. Native SQL watch-only wallets still have
+// encrypted vault material and need the private passphrase.
 func openAndUnlockWallet(ctx context.Context, cfg wallet.ManagerConfig,
 	password []byte) (*wallet.Manager, *wallet.Wallet, error) {
 
@@ -982,7 +1006,7 @@ func openAndUnlockWallet(ctx context.Context, cfg wallet.ManagerConfig,
 	}
 
 	w := wallets[0]
-	if !w.IsWatchOnly() {
+	if cfg.Backend != wallet.DBBackendKVDB || !w.IsWatchOnly() {
 		err = w.Unlock(ctx, wallet.UnlockRequest{
 			Passphrase: password,
 			Timeout:    -1,
@@ -1059,17 +1083,6 @@ func (u *UnlockerService) UnlockWallet(ctx context.Context,
 func (u *UnlockerService) ChangePassword(ctx context.Context,
 	in *lnrpc.ChangePasswordRequest) (*lnrpc.ChangePasswordResponse, error) {
 
-	u.mtx.Lock()
-	exists, err := u.walletExistsLocked(ctx)
-	if err != nil {
-		u.mtx.Unlock()
-		return nil, err
-	}
-	if !exists {
-		u.mtx.Unlock()
-		return nil, errors.New("wallet not found")
-	}
-
 	publicPw := in.CurrentPassword
 	privatePw := in.CurrentPassword
 
@@ -1080,56 +1093,44 @@ func (u *UnlockerService) ChangePassword(ctx context.Context,
 		privatePw = lnwallet.DefaultPrivatePassphrase
 	}
 
-	// Make sure the new password meets our constraints.
+	// Reject an invalid replacement before opening the wallet.
 	if err := ValidatePassword(in.NewPassword); err != nil {
-		u.mtx.Unlock()
 		return nil, err
 	}
 
+	u.mtx.Lock()
 	cfg, err := u.resolveManagerConfig(0, publicPw)
 	if err != nil {
 		u.mtx.Unlock()
 		return nil, err
 	}
 
-	mgr, err := wallet.NewManager(ctx, cfg)
-	if err != nil {
-		u.mtx.Unlock()
-		return nil, err
+	// Legacy KVDB needs its existing bucket probe before Manager startup.
+	if cfg.Backend == wallet.DBBackendKVDB {
+		exists, err := u.walletExistsLocked(ctx)
+		if err != nil {
+			u.mtx.Unlock()
+			return nil, err
+		}
+		if !exists {
+			u.mtx.Unlock()
+			return nil, errors.New("wallet not found")
+		}
 	}
-	wallets, err := mgr.Start(ctx)
-	if err != nil {
-		u.mtx.Unlock()
-		return nil, err
-	}
-	if len(wallets) == 0 {
-		_ = mgr.Stop()
-		u.mtx.Unlock()
-		return nil, errors.New("wallet not found")
-	}
-	w := wallets[0]
-	unloadFn := stopManagerFunc(mgr)
-	u.mtx.Unlock()
 
+	mgr, w, err := openAndUnlockWallet(ctx, cfg, privatePw)
+	u.mtx.Unlock()
+	if err != nil {
+		return nil, err
+	}
+
+	unloadFn := stopManagerFunc(mgr)
 	orderlyReturn := false
 	defer func() {
 		if !orderlyReturn {
 			_ = unloadFn()
 		}
 	}()
-
-	// Verify the current passphrase via Unlock before removing macaroon
-	// files on disk. Watch-only KVDB wallets validate publicPw during
-	// Manager.Start above.
-	if !w.IsWatchOnly() {
-		err = w.Unlock(ctx, wallet.UnlockRequest{
-			Passphrase: privatePw,
-			Timeout:    -1,
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
 
 	// Before we actually change the password, we need to check if all flags
 	// were set correctly. The content of the previously generated macaroon
@@ -1150,13 +1151,19 @@ func (u *UnlockerService) ChangePassword(ctx context.Context,
 		}
 	}
 
+	// Rotate passphrases according to the active storage backend: KVDB
+	// rotates both public and private passphrases atomically, whereas SQL
+	// wallets have only the private passphrase.
 	changeReq := wallet.ChangePassphraseRequest{
-		ChangePrivate: !w.IsWatchOnly(),
-		PrivateOld:    privatePw,
-		PrivateNew:    in.NewPassword,
-		ChangePublic:  true,
-		PublicOld:     publicPw,
-		PublicNew:     in.NewPassword,
+		ChangePrivate: !w.IsWatchOnly() ||
+			cfg.Backend != wallet.DBBackendKVDB,
+		PrivateOld: privatePw,
+		PrivateNew: in.NewPassword,
+	}
+	if cfg.Backend == wallet.DBBackendKVDB {
+		changeReq.ChangePublic = true
+		changeReq.PublicOld = publicPw
+		changeReq.PublicNew = in.NewPassword
 	}
 
 	err = w.ChangePassphrase(ctx, changeReq)

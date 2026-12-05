@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"math"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -686,6 +687,26 @@ func TestFetchTxError(t *testing.T) {
 	require.ErrorIs(t, err, wallet.ErrWalletStopped)
 }
 
+var fastScryptTestOnce sync.Once
+
+// configureFastScryptForTest configures fast scrypt parameters once for wallet
+// unit tests so global waddrmgr key-gen hooks remain race-free.
+func configureFastScryptForTest() {
+	fastScryptTestOnce.Do(func() {
+		fastScrypt := waddrmgr.FastScryptOptions
+		keyGen := func(passphrase *[]byte,
+			_ *waddrmgr.ScryptOptions) (*snacl.SecretKey, error) {
+
+			return snacl.NewSecretKey(
+				passphrase, fastScrypt.N, fastScrypt.R,
+				fastScrypt.P,
+			)
+		}
+		waddrmgr.SetSecretKeyGen(keyGen)
+		waddrmgr.DefaultScryptOptions = fastScrypt
+	})
+}
+
 // TestMigrateWatchOnlyKVDBPurgesKeysSuccess verifies that reopening a spendable
 // KVDB wallet with WatchOnly and MigrateWatchOnly converts the wallet inside
 // btcwallet.New before InternalWallet() is captured by BtcWalletKeyRing,
@@ -694,16 +715,7 @@ func TestMigrateWatchOnlyKVDBPurgesKeysSuccess(t *testing.T) {
 	// Arrange: Configure fast scrypt, create a spendable legacy bbolt
 	// wallet, and record the expected KeyFamilyNodeKey public key before
 	// migrating to watch-only.
-	fastScrypt := waddrmgr.FastScryptOptions
-	waddrmgr.DefaultScryptOptions = fastScrypt
-	keyGen := func(passphrase *[]byte, _ *waddrmgr.ScryptOptions) (
-		*snacl.SecretKey, error) {
-
-		return snacl.NewSecretKey(
-			passphrase, fastScrypt.N, fastScrypt.R, fastScrypt.P,
-		)
-	}
-	waddrmgr.SetSecretKeyGen(keyGen)
+	configureFastScryptForTest()
 
 	seedBytes, err := hex.DecodeString("4a7611b6979ba7c4bc5c5cd2239b2973")
 	require.NoError(t, err)
@@ -810,4 +822,64 @@ func TestMigrateWatchOnlyKVDBPurgesKeysSuccess(t *testing.T) {
 	require.True(t, wc.InternalWallet().IsWatchOnly())
 	require.Equal(t, expectedPubHex, actualPubHex)
 	require.Error(t, privErr)
+}
+
+// TestMigrateWatchOnlyNativeSQLRejectedError verifies that attempting to
+// convert a spendable native SQL wallet via MigrateWatchOnly fails immediately
+// with an explicit error naming --remotesigner.migrate-wallet-to-watch-only.
+func TestMigrateWatchOnlyNativeSQLRejectedError(t *testing.T) {
+	// Arrange: Configure fast scrypt and create a spendable native SQLite
+	// wallet on disk.
+	configureFastScryptForTest()
+
+	seedBytes, err := hex.DecodeString("4a7611b6979ba7c4bc5c5cd2239b2973")
+	require.NoError(t, err)
+
+	pubPass := []byte("sql-migrate-pub-pass")
+	privPass := []byte("sql-migrate-priv-pass")
+	params := &chaincfg.RegressionNetParams
+	sqlDir := t.TempDir()
+	mgrCfg := wallet.ManagerConfig{
+		Backend:    wallet.DBBackendSQLite,
+		DataSource: filepath.Join(sqlDir, "wallet.sqlite"),
+	}
+
+	initChain := newGenesisMockChain(t, params)
+	wc, err := New(Config{
+		PrivatePass:   privPass,
+		PublicPass:    pubPass,
+		HdSeed:        seedBytes,
+		NetParams:     params,
+		CoinType:      params.HDCoinType,
+		ChainSource:   initChain,
+		ManagerConfig: &mgrCfg,
+	}, blockcache.NewBlockCache(1024))
+	require.NoError(t, err)
+	require.NoError(t, wc.Stop())
+
+	// Act: Attempt to reopen the spendable SQLite wallet with WatchOnly and
+	// MigrateWatchOnly enabled.
+	reopenChain := newGenesisMockChain(t, params)
+	reopenCfg := wallet.ManagerConfig{
+		Backend:    wallet.DBBackendSQLite,
+		DataSource: filepath.Join(sqlDir, "wallet.sqlite"),
+	}
+	migratedWC, err := New(Config{
+		PrivatePass:      privPass,
+		PublicPass:       pubPass,
+		NetParams:        params,
+		CoinType:         params.HDCoinType,
+		ChainSource:      reopenChain,
+		ManagerConfig:    &reopenCfg,
+		WatchOnly:        true,
+		MigrateWatchOnly: true,
+	}, blockcache.NewBlockCache(1024))
+
+	// Assert: Verify explicit rejection of watch-only migration on native
+	// SQL storage.
+	require.Nil(t, migratedWC)
+	require.Error(t, err)
+	require.ErrorContains(
+		t, err, "--remotesigner.migrate-wallet-to-watch-only",
+	)
 }
