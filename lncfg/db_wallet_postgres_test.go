@@ -18,6 +18,7 @@ import (
 	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lnmock"
 	"github.com/lightningnetwork/lnd/sqldb"
+	"github.com/lightningnetwork/lnd/walletunlocker"
 	"github.com/stretchr/testify/require"
 )
 
@@ -232,4 +233,47 @@ func TestGetBackendsPostgresWalletSelectionError(t *testing.T) {
 			require.ErrorContains(t, err, tc.expErrSubstr)
 		})
 	}
+}
+
+// TestNativePostgresWalletDiscoveryMissing verifies that checking an
+// uninitialized native PostgreSQL wallet leaves its schema absent.
+func TestNativePostgresWalletDiscoveryMissing(t *testing.T) {
+	// Arrange: Point the unlocker at a disposable DSN on which no wallet
+	// manager has claimed the btcwallet schema.
+	fixture := sqldb.NewTestPgFixture(
+		t, sqldb.DefaultPostgresFixtureLifetime,
+	)
+	t.Cleanup(func() {
+		fixture.TearDown(t)
+	})
+	dsn := fixture.GetConfig("test").Dsn
+	params := &chaincfg.RegressionNetParams
+	chainSrc := &lnmock.MockChain{}
+	t.Cleanup(func() { chainSrc.AssertExpectations(t) })
+	service := walletunlocker.New(params, nil, false, "")
+	service.SetManagerConfig(wallet.ManagerConfig{
+		Backend:     wallet.DBBackendPostgres,
+		DataSource:  dsn,
+		ChainParams: *params,
+		ChainSource: chainSrc,
+	})
+
+	// Act: Query discovery and attempt to unlock the absent wallet.
+	exists, err := service.WalletExists()
+	require.NoError(t, err)
+	_, _, _, err = service.LoadAndUnlockManaged(nil, nil, 0)
+
+	// Assert: Both calls report the absent wallet and leave the schema
+	// unclaimed, so default startup can still select legacy KVDB.
+	require.False(t, exists)
+	require.ErrorContains(t, err, "wallet not found")
+	db, err := sql.Open("pgx", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	var hasSchema bool
+	err = db.QueryRowContext(
+		t.Context(), "SELECT to_regnamespace('btcwallet') IS NOT NULL",
+	).Scan(&hasSchema)
+	require.NoError(t, err)
+	require.False(t, hasSchema)
 }
