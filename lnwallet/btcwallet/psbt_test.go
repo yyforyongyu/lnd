@@ -10,7 +10,9 @@ import (
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -58,10 +60,19 @@ const (
 	nestedP2WKH                 testInputType = 2
 	singleKeyP2WSH              testInputType = 3
 	singleKeyDoubleTweakedP2WSH testInputType = 4
+	hardenedP2WKH               testInputType = 5
 )
 
 func (i testInputType) keyPath() []uint32 {
 	switch i {
+	case hardenedP2WKH:
+		return []uint32{
+			hardenedKey(waddrmgr.KeyScopeBIP0084.Purpose),
+			hardenedKey(0),
+			hardenedKey(0),
+			0, hardenedKey(1),
+		}
+
 	case nestedP2WKH:
 		return []uint32{
 			hardenedKey(waddrmgr.KeyScopeBIP0049Plus.Purpose),
@@ -105,7 +116,7 @@ func (i testInputType) output(t *testing.T,
 		err           error
 	)
 	switch i {
-	case plainP2WKH:
+	case plainP2WKH, hardenedP2WKH:
 		h := address.Hash160(privKey.PubKey().SerializeCompressed())
 		addr, err = address.NewAddressWitnessPubKeyHash(h, netParams)
 		require.NoError(t, err)
@@ -167,7 +178,7 @@ func (i testInputType) output(t *testing.T,
 		require.NoError(t, err)
 
 	default:
-		t.Fatalf("invalid input type")
+		require.FailNow(t, "invalid input type")
 	}
 
 	pkScript, err := txscript.PayToAddrScript(addr)
@@ -259,27 +270,39 @@ func TestSignPsbt(t *testing.T) {
 	testCases := []struct {
 		name      string
 		inputType testInputType
-	}{{
-		name:      "plain P2WKH",
-		inputType: plainP2WKH,
-	}, {
-		name:      "tweaked P2WKH",
-		inputType: tweakedP2WKH,
-	}, {
-		name:      "nested P2WKH",
-		inputType: nestedP2WKH,
-	}, {
-		name:      "single key P2WSH",
-		inputType: singleKeyP2WSH,
-	}, {
-		name:      "single key double tweaked P2WSH",
-		inputType: singleKeyDoubleTweakedP2WSH,
-	}}
+	}{
+		{
+			name:      "plain P2WKH",
+			inputType: plainP2WKH,
+		},
+		{
+			name:      "tweaked P2WKH",
+			inputType: tweakedP2WKH,
+		},
+		{
+			name:      "nested P2WKH",
+			inputType: nestedP2WKH,
+		},
+		{
+			name:      "single key P2WSH",
+			inputType: singleKeyP2WSH,
+		},
+		{
+			name:      "single key double tweaked P2WSH",
+			inputType: singleKeyDoubleTweakedP2WSH,
+		},
+		{
+			name:      "hardened P2WKH",
+			inputType: hardenedP2WKH,
+		},
+	}
 
 	for _, tc := range testCases {
 
 		// This is the private key we're going to sign with.
-		privKey, err := w.deriveKeyByBIP32Path(tc.inputType.keyPath())
+		privKey, err := derivePrivKeyByBIP32PathForTest(
+			w, tc.inputType.keyPath(),
+		)
 		require.NoError(t, err)
 
 		txOut, witnessScript := tc.inputType.output(t, privKey)
@@ -343,6 +366,83 @@ func TestSignPsbt(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, vm.Execute())
 	}
+}
+
+// TestFinalizePsbtWatchOnlyAccount verifies that selecting a watch-only
+// account cannot add a signature, while valid supplied signatures can finalize.
+func TestFinalizePsbtWatchOnlyAccount(t *testing.T) {
+	// Arrange: Import a foreign BIP84 account into a spendable wallet and
+	// construct a PSBT for one input derived from the wallet's default
+	// account. This input can be signed by the wallet, but not the import.
+	w := newSQLiteUnitTestWallet(t)
+	seed := sha256.Sum256([]byte("watch-only finalization test account"))
+	key, err := hdkeychain.NewMaster(seed[:], netParams)
+	require.NoError(t, err)
+	for _, part := range plainP2WKH.keyPath()[:3] {
+		key, err = key.Derive(part)
+		require.NoError(t, err)
+	}
+	xpub, err := key.Neuter()
+	require.NoError(t, err)
+	const name = "watch-only"
+	addrType := waddrmgr.WitnessPubKey
+	_, _, _, err = w.ImportAccount(name, xpub, 0, &addrType, false)
+	require.NoError(t, err)
+
+	addr, err := w.NewAddress(
+		lnwallet.WitnessPubKey, false, lnwallet.DefaultAccountName,
+	)
+	require.NoError(t, err)
+	script, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+	info, err := w.AddressInfo(addr)
+	require.NoError(t, err)
+	derivation, _, _, err := Bip32DerivationFromAddress(info)
+	require.NoError(t, err)
+
+	outpoint := wire.OutPoint{Hash: chainhash.Hash{1}}
+	packet, err := psbt.New(
+		[]*wire.OutPoint{&outpoint},
+		[]*wire.TxOut{wire.NewTxOut(testValue-1000, script)},
+		2, 0, []uint32{wire.MaxTxInSequenceNum},
+	)
+	require.NoError(t, err)
+	packet.Inputs[0].SighashType = txscript.SigHashAll
+	packet.Inputs[0].WitnessUtxo = wire.NewTxOut(testValue, script)
+	packet.Inputs[0].Bip32Derivation = []*psbt.Bip32Derivation{derivation}
+	original, err := packet.B64Encode()
+	require.NoError(t, err)
+
+	// Act: Try both watch-only selections against the unsigned input.
+	accountNames := []string{name, waddrmgr.ImportedAddrAccountName}
+	for _, accountName := range accountNames {
+		err = w.FinalizePsbt(packet, accountName)
+
+		// Assert: Reject each request and leave the packet untouched.
+		require.Error(t, err, accountName)
+		after, err := packet.B64Encode()
+		require.NoError(t, err)
+		require.Equal(t, original, after, accountName)
+	}
+
+	// Arrange: Sign once, then copy the packet for both selections.
+	_, err = w.SignPsbt(packet)
+	require.NoError(t, err)
+	importedPacket, err := clonePsbtPacket(packet)
+	require.NoError(t, err)
+
+	// Act: Finalize the two presigned packets through the watch-only
+	// selections. The managed finalizer checks the supplied scripts.
+	err = w.FinalizePsbt(packet, name)
+	importedErr := w.FinalizePsbt(
+		importedPacket, waddrmgr.ImportedAddrAccountName,
+	)
+
+	// Assert: Both selections complete without adding wallet signatures.
+	require.NoError(t, err)
+	require.True(t, packet.IsComplete())
+	require.NoError(t, importedErr)
+	require.True(t, importedPacket.IsComplete())
 }
 
 // TestEstimateInputWeight tests that we correctly estimate the weight of a
@@ -614,10 +714,8 @@ func TestBip32DerivationFromAddress(t *testing.T) {
 
 		addrInfo, err := w.AddressInfo(addr)
 		require.NoError(t, err)
-		managedAddr, ok := addrInfo.(waddrmgr.ManagedPubKeyAddress)
-		require.True(t, ok)
 
-		d, trD, path, err := Bip32DerivationFromAddress(managedAddr)
+		d, trD, path, err := Bip32DerivationFromAddress(addrInfo)
 		require.NoError(t, err)
 
 		require.Equal(t, tc.expectedPath, path)

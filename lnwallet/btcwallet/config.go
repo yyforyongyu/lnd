@@ -10,6 +10,12 @@ import (
 	"github.com/btcsuite/btcwallet/wallet"
 )
 
+const (
+	// DefaultWalletName is the durable wallet name used by lnd for its
+	// managed btcwallet instance.
+	DefaultWalletName = "default"
+)
+
 var (
 	// defaultPubPassphrase is the default public wallet passphrase which is
 	// used when the user indicates they do not want additional protection
@@ -58,15 +64,19 @@ type Config struct {
 	// CoinType specifies the BIP 44 coin type to be used for derivation.
 	CoinType uint32
 
-	// Wallet is an unlocked wallet instance that is set if the
-	// UnlockerService has already opened and unlocked the wallet. If this
-	// is nil, then a wallet might have just been created or is simply not
-	// encrypted at all, in which case it should be attempted to be loaded
-	// normally when creating the BtcWallet.
+	// Wallet is a started wallet instance that is set if the
+	// UnlockerService or startup builder has already opened or created the
+	// wallet. If nil, New starts a Manager and creates or loads the wallet.
 	Wallet *wallet.Wallet
 
-	// LoaderOptions holds functional wallet db loader options.
-	LoaderOptions []LoaderOption
+	// Manager is the active wallet.Manager owning Wallet when startup has
+	// already initialized managed wallet storage.
+	Manager *wallet.Manager
+
+	// ManagerConfig describes the storage backend and runtime configuration
+	// for constructing a wallet.Manager when Manager is nil or needs to be
+	// restarted during watch-only KVDB migration.
+	ManagerConfig *wallet.ManagerConfig
 
 	// CoinSelectionStrategy is the strategy that is used for selecting
 	// coins when funding a transaction.
