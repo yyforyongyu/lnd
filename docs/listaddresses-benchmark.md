@@ -1,11 +1,11 @@
-# WalletKit ListAddresses benchmark
+# WalletKit list RPC benchmarks
 
-The benchmark sends an empty `ListAddresses` request through the
-generated WalletKit client to a loopback gRPC server. Timing includes
+The benchmarks send empty `ListAddresses` and `ListUnspent` requests through
+the generated WalletKit client to a loopback gRPC server. Timing includes
 wallet reads, WalletKit response conversion, and gRPC encoding and decoding.
-The warm call records the address count, total satoshis, and a digest
-of sorted address and balance rows. The last timed reply must match
-the warm response.
+The warm call records the row count, total satoshis, and a digest sorted by
+address and balance or by outpoint and amount. The last timed reply must
+match the warm response.
 
 | Engine | Legacy wallet | Candidate wallet |
 | --- | --- | --- |
@@ -61,8 +61,8 @@ produce btcwallet diagnostics separate from the lnd measurements.
 
 ## Collect one sample per configuration
 
-Run the next block in the same Bash session. It runs the address RPC across
-all six configurations on the 203-address, 2,030-address, and 20,300-address workloads.
+Run the next block in the same Bash session. It runs each RPC across all six
+configurations on the 203-address, 2,030-address, and 20,300-address workloads.
 Each invocation uses the same pinned client and a three-second benchmark
 target. The runner emits one sample per invocation.
 
@@ -114,41 +114,45 @@ sample() {
     ) 2>&1 | tee "$out/$method-$variant-$backend-$workload.log"
 }
 
-method=list-addresses
-benchmark=BenchmarkListAddressesRPC
-for workload in small-node medium-node large-node; do
-    sample "$legacy_checkout" legacy kvdb legacy
-    sample "$candidate_checkout" maintained kvdb kvdb
-    sample "$legacy_checkout" legacy sqlite legacy
-    sample "$candidate_checkout" native sqlite sqlite "$sqlite_key"
+for method in list-unspent list-addresses; do
+    benchmark=BenchmarkListUnspentRPC
+    if [[ "$method" == list-addresses ]]; then
+        benchmark=BenchmarkListAddressesRPC
+    fi
+    for workload in small-node medium-node large-node; do
+        sample "$legacy_checkout" legacy kvdb legacy
+        sample "$candidate_checkout" maintained kvdb kvdb
+        sample "$legacy_checkout" legacy sqlite legacy
+        sample "$candidate_checkout" native sqlite sqlite "$sqlite_key"
 
-    # Each RPC gets an empty legacy namespace and a private native
-    # restore, so setup never touches an earlier sample's database.
-    suffix="${method//-/_}_${workload//-/_}"
-    legacy_db="legacy_$suffix"
-    native_db="native_$suffix"
-    docker exec "$pg_container" createdb -U postgres "$legacy_db"
-    docker exec "$pg_container" createdb -U postgres "$native_db"
-    archive="/fixtures/lnd-wallet/v1/$pg_key/postgres/$workload.db"
-    docker run --rm -v btcwallet-bench-fixtures:/fixtures:ro \
-        --entrypoint cat "$pg_image" "$archive" |
-        docker exec -i "$pg_container" pg_restore -U postgres \
-            -d "$native_db" --exit-on-error --no-owner --no-acl
-    docker exec "$pg_container" psql -X -U postgres -d "$native_db" \
-        -v ON_ERROR_STOP=1 -c ANALYZE
+        # Each RPC gets an empty legacy namespace and a private native
+        # restore, so setup never touches an earlier sample's database.
+        suffix="${method//-/_}_${workload//-/_}"
+        legacy_db="legacy_$suffix"
+        native_db="native_$suffix"
+        docker exec "$pg_container" createdb -U postgres "$legacy_db"
+        docker exec "$pg_container" createdb -U postgres "$native_db"
+        archive="/fixtures/lnd-wallet/v1/$pg_key/postgres/$workload.db"
+        docker run --rm -v btcwallet-bench-fixtures:/fixtures:ro \
+            --entrypoint cat "$pg_image" "$archive" |
+            docker exec -i "$pg_container" pg_restore -U postgres \
+                -d "$native_db" --exit-on-error --no-owner --no-acl
+        docker exec "$pg_container" psql -X -U postgres -d "$native_db" \
+            -v ON_ERROR_STOP=1 -c ANALYZE
 
-    pg_dsn=postgres://postgres:postgres@host.docker.internal:6544
-    sample "$legacy_checkout" legacy postgres legacy '' \
-        "$pg_dsn/$legacy_db?sslmode=disable"
-    sample "$candidate_checkout" native postgres postgres "$pg_key" \
-        "$pg_dsn/$native_db?sslmode=disable"
+        pg_dsn=postgres://postgres:postgres@host.docker.internal:6544
+        sample "$legacy_checkout" legacy postgres legacy '' \
+            "$pg_dsn/$legacy_db?sslmode=disable"
+        sample "$candidate_checkout" native postgres postgres "$pg_key" \
+            "$pg_dsn/$native_db?sslmode=disable"
+    done
 done
 docker stop "$pg_container" >/dev/null
 trap - EXIT
 ```
 
 Compare row counts, total satoshis, and digests across all six samples for
-each workload before comparing latency or allocations. Retain the
+each RPC and workload before comparing latency or allocations. Retain the
 logs, fixture keys, and the lnd, wallet, and runner revisions.
 
 The native schema keys above are from the pinned wallet source. To check a
