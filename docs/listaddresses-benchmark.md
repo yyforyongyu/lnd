@@ -1,4 +1,4 @@
-# WalletKit list RPC benchmarks
+# WalletKit list RPCs and wallet startup benchmarks
 
 The benchmarks send empty `ListAddresses` and `ListUnspent` requests through
 the generated WalletKit client to a loopback gRPC server. Timing includes
@@ -159,3 +159,56 @@ The native schema keys above are from the pinned wallet source. To check a
 key, concatenate that backend's `bootstrap/*.sql` followed by
 `migrations/*.sql` under `wallet/internal/sql/{sqlite,pg}` in the runner's
 glob order and hash the result with SHA-256.
+
+## Measure wallet startup
+
+The startup case uses a real regtest daemon with a funded, seeded wallet.
+It measures from process launch through wallet unlock to the first harness
+`GetInfo` observation that is synced at the target tip. The wallet starts
+ten blocks behind. Wallet creation, mining, and teardown are outside the
+timer. The sample includes the normal RPC readiness and polling delays.
+
+Use the same Bitcoin Core version on `PATH` for both checkouts and the
+default btcd miner. Run serially with a disposable PostgreSQL server on the
+itest port. Use the same Bash variables as the RPC setup, and keep fixture
+preparation and RPC measurements idle during startup timing.
+
+```bash
+cp "$candidate_checkout/itest/lnd_wallet_startup_bench_test.go" \
+    "$legacy_checkout/itest/"
+startup_pg=lnd-wallet-startup-bench-pg
+docker run --rm -d --name "$startup_pg" -p 127.0.0.1:6432:5432 \
+    -e POSTGRES_PASSWORD=postgres "$pg_image" postgres -N 1500 \
+    -c max_pred_locks_per_transaction=1024 \
+    -c max_locks_per_transaction=128 -c enable_seqscan=off
+trap 'docker stop "$startup_pg" >/dev/null' EXIT
+until docker exec "$startup_pg" pg_isready -h 127.0.0.1 -U postgres; do
+    sleep 1
+done
+
+startup() (
+    cd "$1/itest"
+    local label=$2
+    local test_case='^TestLightningNetworkDaemon$/^tranche.*$/^.*$/^bitcoind$'
+    shift 2
+    ./itest.test -test.count=1 -test.v -logoutput \
+        -test.run="$test_case/^wallet_startup_benchmark$" \
+        -logdir="$out/startup-$label-logs" \
+        -lndexec="$PWD/lnd-itest" -btcdexec="$PWD/btcd-itest" "$@" \
+        2>&1 | tee "$out/startup-$label.log"
+)
+
+for checkout in "$legacy_checkout" "$candidate_checkout"; do
+    (cd "$checkout" && make build-itest backend=bitcoind \
+        tags='walletstartupbench kvdb_sqlite kvdb_postgres')
+done
+startup "$legacy_checkout" legacy-bbolt -dbbackend=bbolt
+startup "$candidate_checkout" maintained-bbolt -dbbackend=bbolt
+startup "$legacy_checkout" legacy-sqlite -dbbackend=sqlite
+startup "$candidate_checkout" native-sqlite -dbbackend=sqlite -nativesqlwallet
+startup "$legacy_checkout" legacy-postgres -dbbackend=postgres
+startup "$candidate_checkout" native-postgres -dbbackend=postgres -nativesqlwallet
+```
+
+Retain the `start_to_synced_ns` line with its gap and tip for each sample.
+Compare startup separately from the saved-fixture RPC results.
