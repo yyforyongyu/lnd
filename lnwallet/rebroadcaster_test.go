@@ -33,10 +33,12 @@ func newMockRebroadcaster(falseStart bool) *mockRebroadcaster {
 	}
 }
 
+// Start publishes readiness for tests that broadcast as soon as it signals.
 func (m *mockRebroadcaster) Start() error {
 	if !m.falseStart {
-		defer m.started.Store(true)
-		defer close(m.startSignal)
+		// The waiter must see Started before it attempts a broadcast.
+		m.started.Store(true)
+		close(m.startSignal)
 	}
 
 	return nil
