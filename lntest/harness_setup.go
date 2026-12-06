@@ -5,6 +5,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/lightningnetwork/lnd/lntest/miner"
 	"github.com/lightningnetwork/lnd/lntest/node"
@@ -64,6 +65,18 @@ func SetupHarnessWithMinerConfig(t *testing.T, binaryPath,
 		return chainBackend.ConnectMiner()
 	}, DefaultTimeout)
 	require.NoError(t, err, "connect miner")
+
+	// A bitcoind peer can connect while it is still downloading the
+	// prepared chain. Finish that download before starting lnd nodes so
+	// the initial history can't overflow their live block event buffers.
+	backend, ok := chainBackend.(interface {
+		waitForMinerTip(chainhash.Hash) error
+	})
+	if ok {
+		tip, _ := miner.GetBestBlock()
+		err := backend.waitForMinerTip(*tip)
+		require.NoError(t, err, "sync chain backend to miner")
+	}
 
 	// Start the HarnessTest with the chainBackend and miner.
 	ht.Start(chainBackend, miner)
